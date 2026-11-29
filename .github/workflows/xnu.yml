@@ -113,8 +113,9 @@ jobs:
           data = kernel.read_bytes()
 
           required = [
-              b"monitoring without clock changes",
+              b"waiting for baseline capture",
               b"HEROLTE POWER: governor on",
+                  b"HERO2LTE V5.1: thermal downshift",
               b"NOTEFE ZC:",
               b"HEROLTE AUDIO: timing mode",
               b"HEROLTE AUDIO: late frames",
@@ -125,7 +126,7 @@ jobs:
               b"HERO2LTE V37: governor",
               b"HERO2LTE V37: mux timeout",
               b"HERO2LTE V371: PLL verified",
-              b"HERO2LTE V371: recovery"
+              b"HERO2LTE V5: Mongoose raise rejected; boot recovery"
           ]
 
           missing = [m for m in required if m not in data]
