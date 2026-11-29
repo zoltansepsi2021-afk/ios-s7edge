@@ -1,0 +1,72 @@
+diff --git a/bsd/dev/herolte_gpu.c b/bsd/dev/herolte_gpu.c
+--- a/bsd/dev/herolte_gpu.c
++++ b/bsd/dev/herolte_gpu.c
+@@ -2759,9 +2759,9 @@
+ 		uint32_t mhz, m;
+ 		uint8_t volt, promise;
+ 	} rates[] = {
+-		{ 1976, 228, 0x62, 5 }, /* 912.5 mV */
+-		{ 2288, 264, 0x6f, 6 }, /* 993.75 mV, Samsung's boot rate */
+-		{ 2600, 300, 0x7c, 7 }, /* 1075 mV */
++		{ 1976, 228, 0x67, 5 }, /* 943.75 mV: handset ASV group 8 */
++		{ 2288, 264, 0x74, 6 }, /* 1025 mV: handset ASV group 8 */
++		{ 2600, 300, 0x82, 7 }, /* 1112.5 mV: handset ASV group 8 */
+ 	};
+ 	static bool done;
+ 	uint32_t mhz = 0, target_m = 0;
+@@ -2843,6 +2843,47 @@
+ 	/* Do not arm transitions until this handset's OPP is verified. */
+ 	hc.saved = false;
+ 	printf("HERO2LTE POWER: V361 boot state captured; transitions disarmed\n");
++
++    printf("HERO2LTE POWER: V361 ASV target %u MHz, %u uV\n",
++        mhz, 300000u + volt * 6250u);
++
++    printf("HERO2LTE POWER: V361 CPU muxes %#x/%#x/%#x, "
++        "status %#x/%#x/%#x, EMA %#x, assist %#x\n",
++        hg_rd(mngs, 0x200), hg_rd(mngs, 0x204),
++        hg_rd(mngs, 0x208), hg_rd(mngs, 0x600),
++        hg_rd(mngs, 0x604), hg_rd(mngs, 0x608),
++        hc.boot_ema, hc.boot_assist);
++
++    uint32_t mifprobe = 0;
++    PE_parse_boot_argn("heromifprobe", &mifprobe,
++        sizeof(mifprobe));
++
++    if (mifprobe) {
++        static const uint32_t bases[] = {
++            0x10850000u, 0x10950000u,
++            0x10a50000u, 0x10b50000u
++        };
++
++        for (unsigned i = 0; i < 4; i++) {
++            vm_offset_t cmu = ml_io_map(bases[i], 0x1000);
++            if (!cmu) {
++                continue;
++            }
++
++            printf("HERO2LTE MIF: V361 channel %u "
++                "PLL %#x CON1 %#x mux %#x/%#x/%#x "
++                "status %#x/%#x/%#x\n",
++                i, hg_rd(cmu, 0x100),
++                hg_rd(cmu, 0x104),
++                hg_rd(cmu, 0x200),
++                hg_rd(cmu, 0x204),
++                hg_rd(cmu, 0x208),
++                hg_rd(cmu, 0x600),
++                hg_rd(cmu, 0x604),
++                hg_rd(cmu, 0x608));
++        }
++    }
++
+ 	printf("HERO2LTE POWER: V361 requested target %u MHz (not applied)\n", mhz);
+ 	(void)set;
+ }
+@@ -3000,6 +3041,7 @@
+ 				mach_msg_type_number_t cnt = PROCESSOR_CPU_LOAD_INFO_COUNT;
+ 				host_t h;
+ 				if (pr == PROCESSOR_NULL || processor_info(pr, PROCESSOR_CPU_LOAD_INFO, &h, (processor_info_t)&li, &cnt) != KERN_SUCCESS) {
++					gov_have[cpu] = false;
+ 					continue;
+ 				}
+ 				if (gov_have[cpu]) {

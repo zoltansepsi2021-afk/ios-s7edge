@@ -54,6 +54,9 @@ jobs:
               print('::error title=build::' + esc(l[:900]))
           print('::error title=build log tail::' + esc('\n'.join(l[:300] for l in clean[-60:])[-30000:]))
           PY
+      - name: Record source revision
+        run: git rev-parse HEAD > out/SOURCE_COMMIT
+
       - uses: actions/upload-artifact@v4
         if: success()
         with:

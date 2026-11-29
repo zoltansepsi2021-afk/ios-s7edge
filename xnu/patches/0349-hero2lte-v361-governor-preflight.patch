@@ -1,0 +1,127 @@
+diff --git a/bsd/dev/herolte_gpu.c b/bsd/dev/herolte_gpu.c
+--- a/bsd/dev/herolte_gpu.c
++++ b/bsd/dev/herolte_gpu.c
+@@ -2752,7 +2752,7 @@
+ }
+ 
+ static void
+-hg_cpu_up(void)
++hc_prepare(void)
+ {
+ 	/* ECT, this phone: rate, MNGS_PLL M (P 3, S 0), vdd_mngs register = (mV - 300) / 6.25, DIV_SCLK_PROMISE */
+ 	static const struct {
+@@ -2830,11 +2830,20 @@
+ 	hc.volt = volt;
+ 	hc.promise = promise;
+ 	printf("HEROLTE CPU: boot state: pll %#x ema %#x assist %#x vdd_mngs %#x\n", hc.boot_pll, hc.boot_ema, hc.boot_assist, now);
+-	if (!hc_go_high()) {
+-		return;
+-	}
+-	hc.saved = ((hc.boot_pll >> 16) & 0x3ff) != 0 && now != 0 && now < volt;
+-	printf("HEROLTE CPU: Mongoose at %u MHz: vdd_mngs %#x -> %#x, con0 %#x\n", mhz, now, volt, hg_rd(mngs, 0x100));
++	/* V361: capture the state before any PLL or PMIC write. */
++	if ((con0 & HC_PLL_BITS) != (0xa1500302u & HC_PLL_BITS) ||
++	    !(con0 & (1u << 29)) || now != 0x3c ||
++	    hg_rd(mngs, 0x208) != 0x200000u ||
++	    hg_rd(mngs, 0x608) != 0x1000u) {
++		printf("HERO2LTE POWER: V361 unexpected boot state, boost refused\n");
++		return;
++	}
++
++	hc.high = false;
++	/* Do not arm transitions until this handset's OPP is verified. */
++	hc.saved = false;
++	printf("HERO2LTE POWER: V361 boot state captured; transitions disarmed\n");
++	printf("HERO2LTE POWER: V361 requested target %u MHz (not applied)\n", mhz);
+ 	(void)set;
+ }
+ 
+@@ -2909,7 +2918,7 @@
+ 	uint32_t gov = 0, gov_lo = 12, gov_hi = 50, gov_ms = 2000, gov_quiet_ms = 0, gov_switches = 0;
+ 	uint32_t gov_n = 0, gov_min = 100, gov_max = 0, gov_sum = 0, gov_ticks = 0, gov_low_ms = 0;
+ 	unsigned int gov_last[8][CPU_STATE_MAX];
+-	bool gov_have = false;
++	bool gov_have[8] = { false };
+ 	PE_parse_boot_argn("herogov", &gov, sizeof(gov));
+ 	PE_parse_boot_argn("herogov_lo", &gov_lo, sizeof(gov_lo));
+ 	PE_parse_boot_argn("herogov_hi", &gov_hi, sizeof(gov_hi));
+@@ -2945,6 +2954,10 @@
+ 		}
+ 		seen_max = top > seen_max ? top : seen_max;
+ 		herolte_soc_top_c = top;
++		if (gov && c[0] > 0 && c[1] > 0 &&
++		    c[2] > 0 && c[3] > 0 && top < 50) {
++			hc_prepare();
++		}
+ 
+         if (!v36_snapshot_done && top > 0 &&
+             v36_snapshot_tries < 300) {
+@@ -2978,7 +2991,9 @@
+ 		}
+ 		bool idle_low = false;
+ 		if (gov) {
+-			uint64_t busy = 0, all = 0;
++			uint64_t all = 0;
++			uint32_t busiest = 0;
++			unsigned valid = 0;
+ 			for (int cpu = 4; cpu < 8; cpu++) {
+ 				processor_t pr = cpu_to_processor(cpu);
+ 				processor_cpu_load_info_data_t li;
+@@ -2987,18 +3002,24 @@
+ 				if (pr == PROCESSOR_NULL || processor_info(pr, PROCESSOR_CPU_LOAD_INFO, &h, (processor_info_t)&li, &cnt) != KERN_SUCCESS) {
+ 					continue;
+ 				}
+-				if (gov_have) {
++				if (gov_have[cpu]) {
+ 					unsigned int u = li.cpu_ticks[CPU_STATE_USER] - gov_last[cpu][CPU_STATE_USER],
+ 					    sy = li.cpu_ticks[CPU_STATE_SYSTEM] - gov_last[cpu][CPU_STATE_SYSTEM],
+ 					    id = li.cpu_ticks[CPU_STATE_IDLE] - gov_last[cpu][CPU_STATE_IDLE];
+-					busy += u + sy;
+-					all += u + sy + id;
++					uint64_t core_busy = (uint64_t)u + sy;
++					uint64_t core_total = core_busy + id;
++					if (core_total) {
++						uint32_t pct = core_busy * 100 / core_total;
++						busiest = pct > busiest ? pct : busiest;
++						all += core_total;
++						valid++;
++					}
+ 				}
+ 				memcpy(gov_last[cpu], li.cpu_ticks, sizeof(li.cpu_ticks));
++				gov_have[cpu] = true;
+ 			}
+-			gov_have = true;
+-			if (all > 0) {
+-				uint32_t pct = (uint32_t)(busy * 100 / all);
++			if (all > 0 && valid == 4) {
++				uint32_t pct = busiest;
+ 				gov_n++;
+ 				gov_sum += pct;
+ 				gov_ticks += (uint32_t)all;
+@@ -3014,7 +3035,7 @@
+ 					gov_low_ms += 200;
+ 				}
+ 			} else {
+-				idle_low = !hc.high;         /* no ticks: keep the state */
++				idle_low = true;            /* invalid load data: request low */
+ 			}
+ 		}
+ 		bool want_low = screen_off || hot_now || idle_low ||
+@@ -3066,7 +3087,7 @@
+ 		thread_bind(cpu_to_processor(0));
+ 		hg_msleep(1);
+ 		for (unsigned i = 0; i < 30; i++) {
+-			hg_cpu_up();
++			/* V361: clock setup belongs to the power thread. */
+ 			hg_msleep(1000);
+ 		}
+ 		thread_bind(NULL);
+@@ -3098,7 +3119,7 @@
+ 				/* On an A53 core, with the Mongoose cluster running on its own clock. */
+ 				thread_bind(cpu_to_processor(0));
+ 				hg_msleep(1);
+-				hg_cpu_up();
++				/* V361: clock setup belongs to the power thread. */
+ 			}
+ 			thread_bind(cpu_to_processor(cores[i]));
+ 			hg_msleep(1);

@@ -119,7 +119,9 @@ jobs:
               b"HEROLTE AUDIO: timing mode",
               b"HEROLTE AUDIO: late frames",
               b"TOP %llums:",
-              b"HERO2LTE POWER: V36 snapshot"
+              b"HERO2LTE POWER: V36 snapshot",
+              b"HERO2LTE POWER: V361 ASV target",
+              b"HERO2LTE MIF: V361 channel"
           ]
 
           missing = [m for m in required if m not in data]
