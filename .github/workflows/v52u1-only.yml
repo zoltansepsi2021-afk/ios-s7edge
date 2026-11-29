@@ -1,0 +1,19 @@
+name: v52u1-only
+on:
+  push:
+    branches: ['v52u1-build-*']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build autorun only
+        run: bash ci/v52u1/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v52u1-autorun
+          path: ci/v52u1/out/
+          if-no-files-found: error
