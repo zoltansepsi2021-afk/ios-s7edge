@@ -1,0 +1,19 @@
+diff --git a/bsd/dev/herolte_gpu.c b/bsd/dev/herolte_gpu.c
+--- a/bsd/dev/herolte_gpu.c
++++ b/bsd/dev/herolte_gpu.c
+@@ -2860,9 +2860,5 @@ hg_power_thread
+-	for (unsigned i = 0; i < 300 && !hc.saved; i++) {
+-		hg_msleep(1000);
+-	}
+ 	if (!hc.saved) {
+-		printf("HEROLTE POWER: the Mongoose cluster's boot state was not saved: left as it is\n");
+-		return;
++		printf("HERO2LTE POWER: monitoring without clock changes\n");
+ 	}
+ 	/* (the rate is changed from an A53, as at boot) */
+ 	thread_bind(cpu_to_processor(0));
+@@ -2987,3 +2983,3 @@ hg_power_thread
+ 		bool want_low = screen_off || hot_now || idle_low;
+-		if (!hc.broken && want_low == hc.high) {
++		if (hc.saved && !hc.broken && want_low == hc.high) {
+ 			bool ok = want_low ? hc_go_low() : hc_go_high();
