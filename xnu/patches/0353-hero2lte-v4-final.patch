@@ -1,0 +1,833 @@
+diff --git a/bsd/dev/herolte_gpu.c b/bsd/dev/herolte_gpu.c
+index f9e1a9e..fc273ef 100644
+--- a/bsd/dev/herolte_gpu.c
++++ b/bsd/dev/herolte_gpu.c
+@@ -425,85 +425,315 @@ hg_clock_report(void)
+ 	    c1 - c0, us, us ? (c1 - c0) / us : 0);
+ }
+ 
+-/*
+- * Boot-arg herogpu_mhz=338 to 650: vdd_g3d is raised to this phone's table and
+- * G3D_PLL relocked at that rate, before the GPU has any work (once the PMIC was not
+- * touched, so only these small steps above its 260 MHz are accepted). Without
+- * the boot-arg nothing is written. A PLL that does not lock goes back.
+- */
++/* V4: shared MIF PLL and four channel muxes, read-only. Samsung's
++ * S5E8890-cmu.c uses MIF_CLK_CTRL0 (TOP + 0x1080), PLL1419x (52 MHz
++ * numerator). This is a clock preflight, not a DRAM timing validator. */
++static unsigned
++hv4_mif_mhz(void)
++{
++    static vm_offset_t cmu_top, ch[4];
++    static const uint32_t pa[] = {0x10850000u, 0x10950000u, 0x10a50000u, 0x10b50000u};
++    if (!cmu_top) cmu_top = ml_io_map(0x10570000u, 0x2000);
++    if (!cmu_top) return 0;
++    uint32_t pll = hg_rd(cmu_top, 0x1080);
++    unsigned m = (pll >> 16) & 0x3ff, p = (pll >> 8) & 0x3f, q = pll & 7;
++    if ((pll & 0xa0000000u) != 0xa0000000u || !m || !p ||
++        ((hg_rd(cmu_top, 0x1088) >> 12) & 1u) != 1u ||
++        ((hg_rd(cmu_top, 0x1090) >> 12) & 1u) != 0u) return 0;
++    for (unsigned i = 0; i < 4; i++) {
++        if (!ch[i]) ch[i] = ml_io_map(pa[i], 0x1000);
++        if (!ch[i]) return 0;
++        if (((hg_rd(ch[i], 0x600) >> 12) & 3u) != 2u ||
++            ((hg_rd(ch[i], 0x608) >> 12) & 3u) != 1u) return 0;
++    }
++    /* ECT dvfs_mif pairs 3588 MHz PLL with 1794 MHz memory OPP. */
++    unsigned mhz = 26u * m / (p << q);
++    switch (mhz) {
++    case 1794: case 1716: case 1539: case 1352:
++    case 1144: case 1014: case 845:
++        return mhz;
++    default:
++        return 0;
++    }
++}
++
++/* ECT BUS0_PLL: 1056 MHz, M=528 P=13 S=0. TOP_MUX_SCLK_BUS0_PLL
++ * selects either the full PLL or its fixed /2. Never write shared parent
++ * clocks. Derive the G3D switch divisor from the verified parent. */
++static unsigned
++hv4_bus0_mhz(vm_offset_t top, bool gpu)
++{
++    uint32_t pll = hg_rd(top, 0x100);
++    if ((pll & 0xa3ff3f07u) != (0xa0000000u | (528u << 16) | (13u << 8)) ||
++        ((hg_rd(top, 0x200) >> 12) & 1u) != 1u ||
++        ((hg_rd(top, 0x500) >> 12) & 3u) != 2u) return 0;
++    if (!gpu) return 1056;
++    unsigned sel = (hg_rd(top, 0x220) >> 12) & 1u;
++    if (((hg_rd(top, 0x520) >> 12) & 3u) != (1u << sel)) return 0;
++    return sel ? 528 : 1056;
++}
++
++/* Samsung CMU muxes: source index at 12, status is one-hot. */
++static bool
++hv4_mux(vm_offset_t b, unsigned sel, unsigned stat, unsigned width, unsigned src)
++{
++    uint32_t mask = (1u << width) - 1u;
++    hg_wr(b, sel, (hg_rd(b, sel) & ~(mask << 12)) | (src << 12));
++    for (unsigned i = 0; i < 1000; i++) {
++        if (((hg_rd(b, sel) >> 12) & mask) == src &&
++            ((hg_rd(b, stat) >> 12) & ((1u << (1u << width)) - 1u)) == (1u << src)) return true;
++        delay(1);
++    }
++    return false;
++}
++
++static bool
++hv4_div(vm_offset_t b, unsigned off, unsigned mask, unsigned val)
++{
++    hg_wr(b, off, (hg_rd(b, off) & ~mask) | val);
++    for (unsigned i = 0; i < 1000; i++) {
++        uint32_t got = hg_rd(b, off);
++        if (!(got & (1u << 25)) && (got & mask) == val) return true;
++        delay(1);
++    }
++    return false;
++}
++
++static bool
++hv4_pll(vm_offset_t b, unsigned off, unsigned lock, uint32_t bits)
++{
++    const uint32_t pms = 0x03ff3f07u;
++    unsigned p = (bits >> 8) & 0x3fu;
++    if (!p) return false;
++    hg_wr(b, lock, p * 150u);
++    hg_wr(b, off, (hg_rd(b, off) & ~(pms | (1u << 26))) | (bits & pms) | (1u << 5));
++    for (unsigned i = 0; i < 10000; i++) {
++        uint32_t a = hg_rd(b, off);
++        if ((a & 0xa0000000u) == 0xa0000000u && (a & pms) == (bits & pms)) return true;
++        delay(1);
++    }
++    return false;
++}
++
++/* V4: handset ECT 005r, G3D ASV group 10. Exact factory PLL and
++ * dividers. 338/419 MHz have the same memory-rail minimum as 260.
++ * 546+ require 800 mV G3D_M, which must not be inferred from BUCK6.
++ * Samsung s2mps16 selects BUCK11 instead of LDO11 on boards with
++ * buck11_en in the PMIC device tree. Opt in ONLY after checking the
++ * actual recovery DT, then require GPIO mode and normal BUCK6 DVS
++ * status at runtime. Never write LDO11 or a regulator mode register. */
++static struct {
++    bool ready, high, broken;
++    vm_offset_t top, g3d;
++    uint32_t boot_pll, div[3], target_div[3], target_pll;
++    unsigned mhz;
++    uint8_t volt, boot_volt, mem_volt, boot_mem;
++    bool buck11, boot_rail_saved;
++    bool recovered;
++} hv4g;
++static const unsigned hv4g_off[] = {0x404, 0x408, 0x40c};
++static const unsigned hv4g_mask[] = {7, 3, 15};
++
+ static void
+ hg_clock_set(void)
+ {
+-	extern bool herolte_apm_g3d_voltage(uint8_t value);
+-	/*
+-	 * This phone's own table, as its Samsung kernel prints it (asv_table, G3D
+-	 * ASV group 11). vdd_g3d register = (mV - 300) / 6.25: 0x30 is the 600 mV and
+-	 * MIF's 0x53 the 818 mV Linux reports after the same bootloader.
+-	 */
+-	static const struct {
+-		uint32_t mhz, m, s;
+-		uint8_t volt;
+-	} rates[] = {
+-		{ 338, 208, 2, 0x30 },  /* 600 mV */
+-		{ 390, 240, 2, 0x32 },  /* the 612.5 mV of 419: between the table's rates, the higher one */
+-		{ 419, 258, 2, 0x32 },  /* 612.5 mV */
+-		{ 546, 168, 1, 0x3a },  /* 662.5 mV */
+-		{ 600, 185, 1, 0x3d },  /* 681.25 mV */
+-		{ 650, 200, 1, 0x40 },  /* 700 mV */
+-	};
+-	uint32_t mhz = 0, m = 0, s = 2;
+-	uint8_t volt = 0, now = 0;
++    uint32_t on = 0, mhz = 0, buck11 = 0;
++    PE_parse_boot_argn("herov4", &on, sizeof(on));
++    PE_parse_boot_argn("herogpu_buck11", &buck11, sizeof(buck11));
++    if (!on || !PE_parse_boot_argn("herogpu_mhz", &mhz, sizeof(mhz))) return;
++    static const struct { unsigned mhz, m, p, s, uv, memuv; unsigned hpm; } opp[] = {
++        {338, 104, 4, 1, 600000, 750000, 1},
++        {419, 129, 4, 1, 618750, 750000, 1}, /* 419.25 MHz */
++        {546, 168, 4, 1, 668750, 800000, 2},
++        {600, 277, 6, 1, 687500, 800000, 2}, /* 600.166 MHz */
++        {650, 100, 4, 0, 706250, 800000, 2},
++    };
++    unsigned i;
++    for (i = 0; i < sizeof(opp)/sizeof(opp[0]); i++) if (opp[i].mhz == mhz) break;
++    if (i == sizeof(opp)/sizeof(opp[0])) return;
++    if (opp[i].memuv > 750000 && buck11 != 1) {
++        printf("HERO2LTE V4 ECT: G3D %u MHz blocked: board BUCK11 not confirmed; selecting 419 MHz candidate\n", mhz);
++        i = 1;
++        mhz = opp[i].mhz;
++    }
++    hv4g.top = ml_io_map(0x10570000u, 0x1000);
++    hv4g.g3d = ml_io_map(0x14aa0000u, 0x1000);
++    if (!hv4g.top || !hv4g.g3d) return;
++    hv4g.boot_pll = hg_rd(hv4g.top, 0x1e0);
++    if ((hv4g.boot_pll & 0xa3ff3f07u) != 0xa0a00402u ||
++        (hg_rd(hv4g.g3d, 0x400) & 7u) != 0u ||
++        ((hg_rd(hv4g.g3d, 0x600) >> 12) & 3u) != 2u ||
++        ((hg_rd(hv4g.g3d, 0x60c) >> 12) & 3u) != 1u) return;
++    static const unsigned boot_div[] = {4, 1, 3};
++    const unsigned target_div[] = {4, opp[i].hpm, 3};
++    for (unsigned d = 0; d < 3; d++) {
++        hv4g.div[d] = hg_rd(hv4g.g3d, hv4g_off[d]) & hv4g_mask[d];
++        if (hv4g.div[d] != boot_div[d]) return;
++        hv4g.target_div[d] = target_div[d];
++    }
++    hv4g.target_pll = (opp[i].m << 16) | (opp[i].p << 8) | opp[i].s;
++    hv4g.volt = (uint8_t)((opp[i].uv - 300000u) / 6250u);
++    hv4g.mem_volt = (uint8_t)((opp[i].memuv - 300000u) / 6250u);
++    hv4g.buck11 = buck11 == 1;
++    hv4g.mhz = mhz;
++    hv4g.ready = true;
++    printf("HERO2LTE V4: G3D candidate %u MHz; awaiting thermal/MIF preflight\n", mhz);
++}
+ 
+-	if (!PE_parse_boot_argn("herogpu_mhz", &mhz, sizeof(mhz))) {
+-		return;
+-	}
+-	for (unsigned i = 0; i < sizeof(rates) / sizeof(rates[0]); i++) {
+-		if (rates[i].mhz == mhz) {
+-			m = rates[i].m;
+-			s = rates[i].s;
+-			volt = rates[i].volt;
+-		}
+-	}
+-	if (!m) {
+-		printf("HEROLTE GPU: clock: herogpu_mhz=%u not accepted\n", mhz);
+-		return;
+-	}
+-	/* The voltage first, and read back: without it the clock stays as the bootloader left it. */
+-	if (!herolte_apm_pmic_read(0x26, &now)) {
+-		printf("HEROLTE GPU: clock: cannot read vdd_g3d, %u MHz not set\n", mhz);
+-		return;
+-	}
+-	if (now < volt) {
+-		uint8_t set = 0;
+-		bool wrote = herolte_apm_g3d_voltage(volt);
+-		delay(100);
+-		if (!wrote || !herolte_apm_pmic_read(0x26, &set) || set != volt) {
+-			printf("HEROLTE GPU: clock: vdd_g3d %#x -> %#x failed (now %#x), %u MHz not set\n", now, volt, set, mhz);
+-			return;
+-		}
+-		printf("HEROLTE GPU: clock: vdd_g3d %#x -> %#x\n", now, set);
+-	}
+-	vm_offset_t top = ml_io_map(0x10570000u, 0x1000);
+-	if (!top) {
+-		return;
+-	}
+-	uint32_t old = hg_rd(top, 0x1e0);
+-	/* 26 MHz * M / (P << S): keep P 4 and S 2, as the bootloader has them. */
+-	if (((old >> 8) & 0x3f) != 4 || (old & 0x7) != 2) {
+-		printf("HEROLTE GPU: clock: G3D_PLL con0=%#x not as expected, left alone\n", old);
+-		return;
+-	}
+-	hg_wr(top, 0x1e0, (old & ~((0x3ffu << 16) | 0x7u)) | (m << 16) | s);
+-	bool locked = false;
+-	for (unsigned i = 0; i < 1000 && !locked; i++) {
+-		delay(10);
+-		locked = (hg_rd(top, 0x1e0) >> 29) & 1;
+-	}
+-	if (!locked) {
+-		hg_wr(top, 0x1e0, old);
+-		delay(1000);
+-	}
+-	printf("HEROLTE GPU: clock: G3D_PLL %#x -> %#x: %s\n", old, hg_rd(top, 0x1e0), locked ? "locked" : "NOT locked, put back");
++/* All callers hold hg_mtx. Preserve shared PLLs, and use the exact
++ * Samsung 264 MHz backup rate regardless of the BUS0 source selector. */
++static bool
++hv4_gpu_backup(void)
++{
++    vm_offset_t t = hv4g.top, g = hv4g.g3d;
++    unsigned parent = hv4_bus0_mhz(t, true);
++    if (parent != 528 && parent != 1056) return false;
++    hg_wr(t, 0x99c, hg_rd(t, 0x99c) | 1u);
++    return (hg_rd(t, 0x99c) & 1u) && hv4_div(t, 0x4fc, 15, parent / 264 - 1) &&
++        hv4_mux(t, 0x38c, 0x68c, 3, 0) && hv4_mux(g, 0x204, 0x604, 1, 1) &&
++        hv4_mux(g, 0x20c, 0x60c, 1, 1);
++}
++
++static bool
++hv4_gpu_restore(void)
++{
++    vm_offset_t t = hv4g.top, g = hv4g.g3d;
++    if (!hv4_gpu_backup() || !hv4_pll(t, 0x1e0, 0xe0, hv4g.boot_pll)) return false;
++    for (unsigned i = 0; i < 3; i++)
++        if (!hv4_div(g, hv4g_off[i], hv4g_mask[i], hv4g.div[i])) return false;
++    if (!hv4_mux(g, 0x20c, 0x60c, 1, 0)) return false;
++    hv4g.high = false;
++    return true;
++}
++
++static unsigned
++hv4_gpu_measured_mhz(void)
++{
++    /* No job may be active. Keep verification short so it does not cost
++     * a whole display frame at each governor transition. */
++    hg_wr(hg_gpu, 0x030, 5);
++    delay(100);
++    uint32_t c0 = hg_rd(hg_gpu, 0x090);
++    uint64_t t0 = mach_absolute_time();
++    delay(2000);
++    uint32_t c1 = hg_rd(hg_gpu, 0x090);
++    uint64_t us = hg_us_since(t0);
++    hg_wr(hg_gpu, 0x030, 6);
++    return us ? (unsigned)((uint32_t)(c1 - c0) / us) : 0;
++}
++
++/* Samsung GPU DVS: status bit 0 set means normal (B6CTRL3); control
++ * bit 1 clear means the alternate B6CTRL2 selector was not requested.
++ * Read only; do not modify the power controller or its DVS state. */
++static bool
++hv4_gpu_normal_supply(void)
++{
++    static vm_offset_t pmu;
++    if (!pmu) pmu = ml_io_map(HG_PMU_PA, 0x8000);
++    return pmu && hg_powered(pmu) && !(hg_rd(pmu, 0x6100) & 2u) &&
++        (hg_rd(pmu, 0x6104) & 1u);
++}
++
++static bool
++hv4_gpu_mem_read(uint8_t *sel)
++{
++    uint8_t ctrl = 0;
++    return hv4_gpu_normal_supply() &&
++        herolte_apm_pmic_read(0x30, &ctrl) && (ctrl & 0xc0u) == 0x80u &&
++        herolte_apm_pmic_read(0x31, sel) && *sel >= 0x48 && *sel <= 0x58;
++}
++
++static bool
++hv4_gpu_mem_set(uint8_t want)
++{
++    extern bool herolte_apm_pmic_write(uint8_t reg, uint8_t value);
++    uint8_t got = 0;
++    if (!hv4g.buck11 || want < 0x48 || want > 0x58 || !hv4_gpu_mem_read(&got))
++        return false;
++    if (got != want) {
++        if (!herolte_apm_pmic_write(0x31, want)) return false;
++        delay(200);
++    }
++    return hv4_gpu_mem_read(&got) && got == want;
++}
++
++static bool
++hv4_gpu_transition(bool high)
++{
++    extern bool herolte_apm_g3d_voltage(uint8_t value);
++    vm_offset_t t = hv4g.top, g = hv4g.g3d;
++    uint8_t rail = 0;
++    if (!hv4g.ready || hv4g.broken || high == hv4g.high) return true;
++    if (!hv4_gpu_normal_supply()) goto voltage_fail;
++    if (!hv4g.boot_rail_saved) {
++        /* Do not assume a write selector from another board. */
++        if (!herolte_apm_pmic_read(0x26, &rail) || rail != 0x30) {
++            hv4g.broken = hv4g.recovered = true;
++            printf("HERO2LTE V4: GPU boot core rail unexpected; no clock changes\n");
++            return false;
++        }
++        hv4g.boot_volt = rail;
++        if (hv4g.buck11 && !hv4_gpu_mem_read(&hv4g.boot_mem)) {
++            printf("HERO2LTE V4: BUCK11 GPIO mode or boot selector rejected\n");
++            goto voltage_fail;
++        }
++        hv4g.boot_rail_saved = true;
++    }
++    if (high) {
++        /* Raise SRAM supply first; never lower a higher boot selector. */
++        if (hv4g.buck11) {
++            uint8_t want = hv4g.boot_mem > hv4g.mem_volt ? hv4g.boot_mem : hv4g.mem_volt;
++            if (!hv4_gpu_mem_set(want)) goto voltage_fail;
++        }
++        if (!herolte_apm_pmic_read(0x26, &rail) || rail < hv4g.boot_volt) goto voltage_fail;
++        if (rail < hv4g.volt) {
++            if (!herolte_apm_g3d_voltage(hv4g.volt)) goto voltage_fail;
++            delay(200);
++        }
++        if (!hv4_gpu_normal_supply() || !herolte_apm_pmic_read(0x26, &rail) || rail != hv4g.volt) goto voltage_fail;
++        if (hv4g.buck11) {
++            uint8_t mem = 0;
++            if (!hv4_gpu_mem_read(&mem) || mem < hv4g.mem_volt) goto voltage_fail;
++        }
++        /* Validate the parent before modifying divider registers. */
++        if (!hv4_bus0_mhz(t, true)) goto voltage_fail;
++        for (unsigned i = 0; i < 3; i++)
++            if (!hv4_div(g, hv4g_off[i], hv4g_mask[i], hv4g.target_div[i])) goto clock_fail;
++        if (!hv4_gpu_backup() || !hv4_pll(t, 0x1e0, 0xe0, hv4g.target_pll) ||
++            !hv4_mux(g, 0x20c, 0x60c, 1, 0)) goto clock_fail;
++        unsigned measured = hv4_gpu_measured_mhz();
++        if (measured + 8u < hv4g.mhz || measured > hv4g.mhz + 8u) {
++            printf("HERO2LTE V4: GPU measurement %u vs %u MHz rejected\n", measured, hv4g.mhz);
++            goto clock_fail;
++        }
++        hv4g.high = true;
++        printf("HERO2LTE V4: GPU %u MHz measured %u MHz PLL %#x (BUCK11 %s)\n", hv4g.mhz, measured, hg_rd(t, 0x1e0), hv4g.buck11 ? "verified" : "not selected");
++        return true;
++    }
++    if (!hv4_gpu_restore()) goto clock_fail;
++    {
++        unsigned measured = hv4_gpu_measured_mhz();
++        if (measured < 252 || measured > 268) goto clock_fail;
++    }
++    /* Only lower the core supply after the original clock is verified. */
++    if (!hv4_gpu_normal_supply() || !herolte_apm_g3d_voltage(hv4g.boot_volt)) goto voltage_fail;
++    delay(200);
++    if (!hv4_gpu_normal_supply() || !herolte_apm_pmic_read(0x26, &rail) || rail != hv4g.boot_volt) goto voltage_fail;
++    /* Core is already back to 260 MHz. Restore SRAM last. */
++    if (hv4g.buck11 && !hv4_gpu_mem_set(hv4g.boot_mem)) goto voltage_fail;
++    printf("HERO2LTE V4: GPU restored 260 MHz\n");
++    return true;
++clock_fail:
++    hv4g.recovered = hv4_gpu_restore();
++    hv4g.broken = true;
++    printf("HERO2LTE V4: GPU transition failed; boot clock %s, supply not lowered\n",
++        hv4g.recovered ? "restored" : "unverified");
++    return false;
++voltage_fail:
++    hv4g.broken = true;
++    hv4g.recovered = !hv4g.high; /* PLL was not touched by this failure path */
++    printf("HERO2LTE V4: GPU voltage verification failed; no clock change\n");
++    return false;
+ }
+ 
+ /*
+@@ -2667,16 +2897,16 @@ static struct {
+ static bool
+ hc_to_switch(void)
+ {
++    uint32_t v4 = 0;
++    PE_parse_boot_argn("herov4", &v4, sizeof(v4));
++    if (v4 && hv4_bus0_mhz(hc.top, false) != 1056) return false;
+     hg_wr(hc.top, 0x990, hg_rd(hc.top, 0x990) | 1);
+-    hg_wr(hc.top, 0x4f0,
+-        (hg_rd(hc.top, 0x4f0) & ~0xfu) | 1);
+-
+     if (!(hg_rd(hc.top, 0x990) & 1u) ||
+-        (hg_rd(hc.top, 0x4f0) & 0xfu) != 1u) {
++        !hv4_div(hc.top, 0x4f0, 15, 1)) {
+         return false;
+     }
+ 
+-    return hc_mux(hc.top, 0x380, 0) &&
++    return hv4_mux(hc.top, 0x380, 0x680, 2, 0) &&
+         hc_mux(hc.mngs, 0x204, 1) &&
+         hc_mux(hc.mngs, 0x208, 1);
+ }
+@@ -2698,7 +2928,7 @@ hc_relock(uint32_t bits)
+ 	for (unsigned i = 0; i < 10000; i++) {
+ 		delay(1);
+ 		uint32_t actual = hg_rd(hc.mngs, 0x100);
+-		if ((actual & (1u << 29)) &&
++		if ((actual & 0xa0000000u) == 0xa0000000u &&
+ 		    (actual & 0x03ff3f07u) == (bits & 0x03ff3f07u)) {
+ 			printf("HERO2LTE V371: PLL verified %#x\n", actual);
+ 			return true;
+@@ -2734,9 +2964,12 @@ hc_go_high(void)
+ 	hg_wr(hc.sysreg, 0x1040, 0);            /* MNGS_ASSIST_CON */
+ 	for (unsigned i = 0; i < HC_NDIVS; i++) {
+ 		uint32_t mask = (1u << hc_divs[i].bits) - 1;
+-		hg_wr(hc.mngs, hc_divs[i].off, (hg_rd(hc.mngs, hc_divs[i].off) & ~mask) |
+-		    (hc_divs[i].off == 0x430 ? hc.promise : hc_divs[i].ratio));
+-		delay(20);
++        unsigned target = hc_divs[i].off == 0x430 ? hc.promise : hc_divs[i].ratio;
++        if (!hv4_div(hc.mngs, hc_divs[i].off, mask, target)) {
++            hc.broken = true;
++            printf("HERO2LTE V4: Mongoose divider rejected %#x\n", hc_divs[i].off);
++            return false;
++        }
+ 	}
+ 	if (!hc_to_switch()) {
+ 		hc.broken = true;
+@@ -2750,6 +2983,8 @@ hc_go_high(void)
+ 		return false;
+ 	}
+ 	if (!hc_from_switch()) {
++        bool recovered = hc_go_low();
++        printf("HERO2LTE V4: Mongoose mux recovery %s\n", recovered ? "complete" : "failed");
+ 		hc.broken = true;
+ 		return false;
+ 	}
+@@ -2790,6 +3025,10 @@ hc_go_low(void)
+ 	hc.high = false;
+ 	hg_wr(hc.sysreg, 0x314, hc.boot_ema);
+ 	hg_wr(hc.sysreg, 0x1040, hc.boot_assist);
++    if (hg_rd(hc.sysreg, 0x314) != hc.boot_ema || hg_rd(hc.sysreg, 0x1040) != hc.boot_assist) {
++        hc.broken = true;
++        return false;
++    }
+ 	uint8_t set = 0;
+ 	bool wrote = herolte_apm_mngs_voltage(hc.boot_volt);
+ 	delay(200);
+@@ -2830,6 +3069,7 @@ hc_prepare(void)
+ 	if (!target_m) {
+ 		return;
+ 	}
++    if (!herolte_apm_pmic_read(0x1d, &now)) return;
+ 	vm_offset_t top = ml_io_map(HC_TOP_PA, 0x1000), mngs = ml_io_map(HC_MNGS_PA, 0x1000), sysreg = ml_io_map(HC_SYSREG_PA, 0x2000);
+ 	if (!top || !mngs || !sysreg) {
+ 		return;
+@@ -2840,9 +3080,6 @@ hc_prepare(void)
+ 	for (unsigned i = 0; i < HC_NDIVS; i++) {
+ 		printf("HEROLTE CPU: div %#x = %#x\n", hc_divs[i].off, hg_rd(mngs, hc_divs[i].off));
+ 	}
+-	if (!herolte_apm_pmic_read(0x1d, &now)) {
+-		return;     /* the APM is not up yet: the next call */
+-	}
+ 	done = true;
+ 	/*
+ 	 * Note FE 0401, read only: the Apollo (Cortex-A53) cluster as S-Boot left it. Nothing in this port sets its
+@@ -2895,8 +3132,25 @@ hc_prepare(void)
+     PE_parse_boot_argn("herov37boost", &boost, sizeof(boost));
+     PE_parse_boot_argn("herov37mifok", &mifok, sizeof(mifok));
+ 
+-    hc.saved = boost == 1 && mifok == 1 &&
+-        mhz == 1976 && volt == 0x67;
++    uint32_t v4 = 0;
++    PE_parse_boot_argn("herov4", &v4, sizeof(v4));
++    if (v4) {
++        unsigned mif = hv4_mif_mhz();
++        unsigned need = mhz == 2288 ? 1794 : mhz == 1976 ? 1539 : 0;
++        if (mhz == 2288 && mif >= 1539 && mif < 1794) {
++            mhz = hc.mhz = 1976;
++            hc.m = 228;
++            volt = hc.volt = 0x67;
++            hc.promise = 5;
++            need = 1539;
++            printf("HERO2LTE V4 ECT: Mongoose 2288 requires MIF 1794; using 1976 candidate\n");
++        }
++        hc.saved = boost == 1 && need && mif >= need;
++        printf("HERO2LTE V4: Mongoose %u MHz MIF %u/%u MHz %s (no override)\n",
++            mhz, mif, need, hc.saved ? "armed" : "blocked");
++    } else {
++        hc.saved = boost == 1 && mifok == 1 && mhz == 1976 && volt == 0x67;
++    }
+ 
+     printf("HERO2LTE V37: governor %s, target %u MHz, %u uV\n",
+         hc.saved ? "armed" : "disarmed",
+@@ -2966,6 +3220,107 @@ hp_boot_mhz(void)
+ 	return p ? 26 * m / (p << s) : 0;
+ }
+ 
++/* V4 Apollo controller: exact ECT 005r dvfs_little rows, reordered by
++ * Samsung CMU register offsets. No caller-supplied divider values. */
++static struct {
++    bool ready, high, broken;
++    vm_offset_t top, ap, sys;
++    uint32_t pll, ema;
++    uint8_t boot_volt, div[8], target[8];
++} hv4a;
++static const unsigned hv4a_mask[] = {7,15,15,15,15,7,7,7};
++extern bool herolte_apm_pmic_write(uint8_t reg, uint8_t value);
++static void
++hv4_apollo_prepare(void)
++{
++    static bool done;
++    uint32_t mhz = 0;
++    if (done || !PE_parse_boot_argn("heroapollo_mhz", &mhz, sizeof(mhz)) || mhz != 1586) return;
++    static const uint8_t boot_div[] = {2,5,7,7,5,5,3,1};
++    static const uint8_t target_div[] = {2,5,9,9,5,5,4,1};
++    if (!herolte_apm_pmic_read(0x1f, &hv4a.boot_volt)) return;
++    done = true;
++    hv4a.top = ml_io_map(0x10570000u, 0x1000);
++    hv4a.ap = ml_io_map(0x11900000u, 0x1000);
++    hv4a.sys = ml_io_map(0x11940000u, 0x1000);
++    if (!hv4a.top || !hv4a.ap || !hv4a.sys) return;
++    hv4a.pll = hg_rd(hv4a.ap, 0x100);
++    hv4a.ema = hg_rd(hv4a.sys, 0x320);
++    if ((hv4a.pll & 0xa3ff3f07u) != 0xa07b0300u || hv4a.boot_volt != 0x50 ||
++        (hg_rd(hv4a.ap, 0x400) & 63u) != 0 ||
++        ((hg_rd(hv4a.ap, 0x600) >> 12) & 3u) != 2u ||
++        ((hg_rd(hv4a.ap, 0x608) >> 12) & 3u) != 1u) return;
++    for (unsigned i = 0; i < 8; i++) {
++        hv4a.div[i] = hg_rd(hv4a.ap, 0x404 + i * 4) & hv4a_mask[i];
++        hv4a.target[i] = target_div[i];
++        if (hv4a.div[i] != boot_div[i] || hv4a.target[i] > hv4a_mask[i]) {
++            printf("HERO2LTE V4 ECT: Apollo boot divider mismatch at %#x\n", 0x404 + i * 4);
++            return;
++        }
++    }
++    hv4a.ready = true;
++    printf("HERO2LTE V4 ECT: Apollo 1586 candidate prepared from factory divider row\n");
++}
++
++static bool
++hv4_apollo_backup(void)
++{
++    vm_offset_t t = hv4a.top, a = hv4a.ap;
++    if (hv4_bus0_mhz(t, false) != 1056) return false;
++    hg_wr(t, 0x994, hg_rd(t, 0x994) | 1u);
++    return (hg_rd(t, 0x994) & 1u) && hv4_div(t, 0x4f4, 15, 1) &&
++        hv4_mux(t, 0x384, 0x684, 2, 0) && hv4_mux(a, 0x204, 0x604, 1, 1) &&
++        hv4_mux(a, 0x208, 0x608, 1, 1);
++}
++
++static bool
++hv4_apollo_transition(bool high)
++{
++    if (!hv4a.ready || hv4a.broken || high == hv4a.high) return true;
++    vm_offset_t a = hv4a.ap;
++    uint8_t read = 0;
++    bool clock_touched = !high;
++    if (high) {
++        if (!herolte_apm_pmic_write(0x1f, 0x72)) goto fail;
++        delay(200);
++        if (!herolte_apm_pmic_read(0x1f, &read) || read != 0x72) goto fail;
++        clock_touched = true;
++        hg_wr(hv4a.sys, 0x320, 0x492); /* Samsung dfslittle_set_ema */
++        if (hg_rd(hv4a.sys, 0x320) != 0x492) goto fail;
++        for (unsigned i = 0; i < 8; i++)
++            if (!hv4_div(a, 0x404 + 4*i, hv4a_mask[i], hv4a.target[i])) goto fail;
++    }
++    if (!hv4_apollo_backup()) goto fail;
++    if (!hv4_pll(a, 0x100, 0, high ? ((183u << 16) | (3u << 8)) : hv4a.pll) ||
++        !hv4_mux(a, 0x208, 0x608, 1, 0)) goto fail;
++    if (!high) {
++        for (unsigned i = 0; i < 8; i++)
++            if (!hv4_div(a, 0x404 + 4*i, hv4a_mask[i], hv4a.div[i])) goto fail;
++        hg_wr(hv4a.sys, 0x320, hv4a.ema);
++        if (hg_rd(hv4a.sys, 0x320) != hv4a.ema ||
++            !herolte_apm_pmic_write(0x1f, hv4a.boot_volt)) goto fail;
++        delay(200);
++        if (!herolte_apm_pmic_read(0x1f, &read) || read != hv4a.boot_volt) goto fail;
++    }
++    hv4a.high = high;
++    printf("HERO2LTE V4: Apollo %u MHz PLL %#x\n", high ? 1586u : 1066u, hg_rd(a, 0x100));
++    return true;
++fail:
++    if (clock_touched && hv4_apollo_backup() && hv4_pll(a, 0x100, 0, hv4a.pll)) {
++        bool restored = true;
++        for (unsigned i = 0; i < 8; i++)
++            if (!hv4_div(a, 0x404 + 4*i, hv4a_mask[i], hv4a.div[i])) restored = false;
++        if (restored && hv4_mux(a, 0x208, 0x608, 1, 0)) {
++            hg_wr(hv4a.sys, 0x320, hv4a.ema);
++            hv4a.high = false;
++            printf("HERO2LTE V4 ECT: Apollo recovered boot clock\n");
++        }
++    }
++    hv4a.broken = true;
++    printf("HERO2LTE V4: Apollo transition failed; no further voltage reduction\n");
++    return false;
++}
++
+ static void
+ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
+ {
+@@ -2979,6 +3334,8 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
+ 	 * herotmu=0: no TMU read at all (and no heat limit).
+ 	 */
+ 	uint32_t hot = 60, tmu_on = 1;
++    uint32_t v4 = 0;
++    PE_parse_boot_argn("herov4", &v4, sizeof(v4));
+ 	PE_parse_boot_argn("herohot", &hot, sizeof(hot));
+ 	PE_parse_boot_argn("herotmu", &tmu_on, sizeof(tmu_on));
+ 	if (hot > 60) hot = 60;
+@@ -2996,8 +3353,8 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
+ 		tmu[i] = ml_io_map(hp_tmu_pa[i], 0x1000);
+ 		if (tmu[i]) {
+ 			uint32_t trim = hg_rd(tmu[i], 0x0);
+-			e25[i] = (int)(trim & 0xff);
+-			e85[i] = (int)((trim >> 8) & 0xff);
++			e25[i] = (int)(trim & (v4 ? 0x1ffu : 0xffu));
++			e85[i] = (int)((trim >> (v4 ? 9 : 8)) & (v4 ? 0x1ffu : 0xffu));
+ 			if (e25[i] > 0 && e85[i] > e25[i] + 20) {
+ 				sensors |= 1u << i;
+ 			}
+@@ -3029,6 +3386,7 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
+ 	bool hot_now = false;
+ 	uint64_t last_log = 0;
+ 	int top = -1000, seen_max = -1000;
++    unsigned v4_cool_samples = 0;
+ 	bool v36_snapshot_done = false;
+ 	unsigned v36_snapshot_tries = 0;
+ 	vm_offset_t v36_mngs = 0;
+@@ -3045,7 +3403,7 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
+ 			if (!(sensors & (1u << i))) {
+ 				continue;
+ 			}
+-			int code = (int)(hg_rd(tmu[i], 0x40) & 0xff);
++			int code = (int)(hg_rd(tmu[i], 0x40) & (v4 ? 0x1ffu : 0xffu));
+ 			int t = (code - e25[i]) * 60 / (e85[i] - e25[i]) + 25;
+ 			if (t > 0 && t < 130) {
+ 				c[i] = t;
+@@ -3145,6 +3503,51 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
+ 		    herolte_fg_temp_dc >= 400 ||
+ 		    c[0] <= 0 || c[1] <= 0 ||
+ 		    c[2] <= 0 || c[3] <= 0;
++        if (v4) {
++            bool valid = c[0] > 0 && c[1] > 0 && c[2] > 0 && c[3] > 0 &&
++                herolte_fg_temp_dc > 0 && herolte_fg_temp_dc < 400;
++            unsigned mif = hv4_mif_mhz();
++            bool low = !valid || off != 0 || hot_now || top >= 55;
++            bool cool_sample = !low && top < 45;
++            v4_cool_samples = cool_sample ? (v4_cool_samples < 10 ? v4_cool_samples + 1 : 10) : 0;
++            bool raise = v4_cool_samples >= 10;
++            bool bus_low = low || mif < 1014;
++            if (raise) hv4_apollo_prepare();
++            if (hv4a.ready && !hv4a.broken && ((bus_low && hv4a.high) || (raise && !hv4a.high && !bus_low)))
++                (void)hv4_apollo_transition(!bus_low);
++            bool gpu_locked;
++            if (bus_low) {
++                lck_mtx_lock(hg_mtx);
++                gpu_locked = true;
++            } else {
++                gpu_locked = lck_mtx_try_lock(hg_mtx);
++            }
++            if (gpu_locked) {
++                static vm_offset_t v4_pmu;
++                if (hv4g.ready && !v4_pmu) v4_pmu = ml_io_map(HG_PMU_PA, 0x8000);
++                if (hg_up_state == 1 && hv4g.ready && !hv4g.broken && v4_pmu && hg_powered(v4_pmu) &&
++                    (hg_rd(hg_gpu, JS_BASE(0) + 0x24) & 0xff) != 0x08 &&
++                    (hg_rd(hg_gpu, JS_BASE(1) + 0x24) & 0xff) != 0x08 &&
++                    (hg_rd(hg_gpu, JS_BASE(2) + 0x24) & 0xff) != 0x08 &&
++                    ((bus_low && hv4g.high) || (raise && !hv4g.high && !bus_low) || hv4g.high)) {
++                    uint8_t mem = 0, core = 0;
++                    bool gpu_low = bus_low || (hv4g.high && (!hv4_gpu_normal_supply() ||
++                        !herolte_apm_pmic_read(0x26, &core) || core < hv4g.volt ||
++                        (hv4g.buck11 && (!hv4_gpu_mem_read(&mem) || mem < hv4g.mem_volt))));
++                    if (!hv4_gpu_transition(!gpu_low) && hv4g.broken && !hv4g.recovered) {
++                        /* Jobs must not run on an unverified clock. A reboot
++                         * is required to recover the GPU in this case. */
++                        hg_up_state = -1;
++                        hg_cores_off();
++                        printf("HERO2LTE V4: GPU disabled after unverified clock recovery\n");
++                    }
++                }
++                lck_mtx_unlock(hg_mtx);
++            }
++            if (low || (!hc.high && !raise)) want_low = true;
++            if (hc.saved && mif < (hc.mhz == 2288 ? 1794u : 1539u))
++                want_low = true;
++        }
+ 		if (hc.saved && !hc.broken && want_low == hc.high) {
+ 			bool ok = want_low ? hc_go_low() : hc_go_high();
+ 			gov_switches++;
+diff --git a/bsd/dev/herolte_touch.c b/bsd/dev/herolte_touch.c
+index a2772e1..5ef3c46 100644
+--- a/bsd/dev/herolte_touch.c
++++ b/bsd/dev/herolte_touch.c
+@@ -18,6 +18,7 @@
+ #include <sys/param.h>
+ #include <sys/systm.h>
+ #include <kern/clock.h>
++#include <kern/locks.h>
+ #include <kern/thread.h>
+ #include <kern/sched_prim.h>
+ #include <machine/machine_routines.h>
+@@ -411,8 +412,11 @@ apm_start(void)
+ }
+ 
+ /* samsung_mbox_send_data() + samsung_mbox_last_tx_done(), polled. */
++static LCK_GRP_DECLARE(ha_apm_grp, "herolte_apm");
++static LCK_MTX_DECLARE(ha_apm_lock, &ha_apm_grp);
++
+ static bool
+-apm_message(uint32_t msg0, uint32_t msg1, uint32_t msg2, uint32_t *reply)
++apm_message_locked(uint32_t msg0, uint32_t msg1, uint32_t msg2, uint32_t *reply)
+ {
+ 	unsigned n;
+ 	for (n = 0; n < 10000 && ((ht_rd(apm_mbox, MBOX_RX_IRQ0) & 1u) ||
+@@ -449,6 +453,16 @@ apm_message(uint32_t msg0, uint32_t msg1, uint32_t msg2, uint32_t *reply)
+ 	return *reply != APM_NO_ACK && *reply != APM_GPIO_ERR;
+ }
+ 
++static bool
++apm_message(uint32_t msg0, uint32_t msg1, uint32_t msg2, uint32_t *reply)
++{
++    bool ok = false;
++    lck_mtx_lock(&ha_apm_lock);
++    if (apm_mbox && apm_pmu) ok = apm_message_locked(msg0, msg1, msg2, reply);
++    lck_mtx_unlock(&ha_apm_lock);
++    return ok;
++}
++
+ static bool
+ apm_pmic_read(uint8_t reg, uint8_t *value)
+ {
+@@ -470,7 +484,7 @@ bool herolte_apm_pmic_read(uint8_t reg, uint8_t *value);
+ bool
+ herolte_apm_pmic_read(uint8_t reg, uint8_t *value)
+ {
+-	return apm_ready && apm_pmic_read(reg, value);
++	return __atomic_load_n(&apm_ready, __ATOMIC_ACQUIRE) && apm_pmic_read(reg, value);
+ }
+ 
+ static bool
+@@ -491,7 +505,7 @@ herolte_apm_pmic_write(uint8_t reg, uint8_t value)
+ bool
+ herolte_apm_mngs_voltage(uint8_t value)
+ {
+-	return apm_ready && apm_pmic_write(0x1d, value);
++	return __atomic_load_n(&apm_ready, __ATOMIC_ACQUIRE) && apm_pmic_write(0x1d, value);
+ }
+ 
+ /* For herolte_gpu.c: vdd_g3d only. Refused until the touch thread has started the APM. */
+@@ -499,7 +513,7 @@ bool herolte_apm_g3d_voltage(uint8_t value);
+ bool
+ herolte_apm_g3d_voltage(uint8_t value)
+ {
+-	return apm_ready && apm_pmic_write(0x26, value);
++	return __atomic_load_n(&apm_ready, __ATOMIC_ACQUIRE) && apm_pmic_write(0x26, value);
+ }
+ 
+ /* Switch on tsp_io (LDO32) then tsp_avdd (LDO33) via the APM. */
+@@ -539,7 +553,7 @@ apm_touch_power_on(void)
+ 		return false;
+ 	}
+ 	printf("HEROLTE APM: LDO32=%#x LDO33=%#x (on = bits 7:6 set)\n", c32, c33);
+-	apm_ready = true;
++	__atomic_store_n(&apm_ready, true, __ATOMIC_RELEASE);
+ 	return (c32 & S2MPS16_ENABLE) && (c33 & S2MPS16_ENABLE);
+ }
+ 
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 2640ac4..321cb9f 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -514,7 +514,9 @@ AppleCLCD::start(IOService *provider)
+ 		if (!keep && mach_timer_coalescing_enabled) {
+ 			mach_timer_coalescing_enabled = FALSE;
+ 		}
+-		uint32_t told = 120;
++        uint32_t v4 = 0;
++        PE_parse_boot_argn("herov4", &v4, sizeof(v4));
++		uint32_t told = v4 ? 60 : 120;
+ 		PE_parse_boot_argn("sweetfb_cahz", &told, sizeof(told));
+ 		OSDictionary *refresh = (told >= 30 && told <= 240) ? OSDictionary::withCapacity(4) : NULL;
+ 		if (refresh != NULL) {
+@@ -616,7 +618,21 @@ AppleCLCD::rearmVsync(IOTimerEventSource *sender)
+ 	if (line != 0 && line <= SWEET_FB_PANEL_LINES) {
+ 		/* The panel is reading: the tick goes with the end of a frame's reading, the panel's own 59.7 Hz. */
+ 		uint64_t left = (SWEET_FB_PANEL_LINES - line) * SWEET_FB_LINE_TICKS;
+-		fVsyncNext = now + left + (left < period / 2 ? period : 0);
++        uint32_t v4 = 0;
++        PE_parse_boot_argn("herov4", &v4, sizeof(v4));
++        if (v4) {
++            /* Align to the next physical blank, not an arbitrary half-period.
++             * Do not schedule two notifications less than half a refresh apart. */
++            uint64_t lead = 0;
++            nanoseconds_to_absolutetime(300000ULL, &lead);
++            uint64_t v4left = 0;
++            nanoseconds_to_absolutetime((SWEET_FB_PANEL_LINES - line) * 5810ULL, &v4left);
++            uint64_t next = now + v4left;
++            if (next <= now + lead || next < fVsyncNext + period / 2) next += period;
++            fVsyncNext = next;
++        } else {
++            fVsyncNext = now + left + (left < period / 2 ? period : 0);
++        }
+ 	} else {
+ 		fVsyncNext += period;
+ 		if (fVsyncNext <= now) {
+@@ -674,6 +690,11 @@ AppleCLCD::showFired(OSObject *owner, IOTimerEventSource *sender)
+ 	IOLockUnlock(fb->fLock);
+ 	static uint64_t zc_traced;
+ 	bool trace = show && (++zc_traced <= 20 || zc_traced % 600 == 0);
++#if defined(ARM64_BOARD_CONFIG_HEROLTE)
++    uint32_t v4 = 0;
++    PE_parse_boot_argn("herov4", &v4, sizeof(v4));
++    if (v4 && !notefe_zc_active()) trace = false;
++#endif
+ 	if (trace) {
+ 		IOLog("NOTEFE ZC: show %llu: swap %llu presenting\n", zc_traced, seq);
+ 	}
