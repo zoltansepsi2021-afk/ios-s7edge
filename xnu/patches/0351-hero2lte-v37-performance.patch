@@ -1,0 +1,192 @@
+diff --git a/bsd/dev/herolte_gpu.c b/bsd/dev/herolte_gpu.c
+--- a/bsd/dev/herolte_gpu.c
++++ b/bsd/dev/herolte_gpu.c
+@@ -2618,11 +2618,24 @@
+ #define HC_MNGS_PA      0x11800000u
+ #define HC_SYSREG_PA    0x11850000u
+ 
+-static void
++static bool
+ hc_mux(vm_offset_t base, uint32_t off, uint32_t src)
+ {
+-	hg_wr(base, off, (hg_rd(base, off) & ~(1u << 12)) | (src << 12));
+-	delay(50);
++    uint32_t stat = off == 0x380 ? 0x680 : off + 0x400;
++    hg_wr(base, off,
++        (hg_rd(base, off) & ~(1u << 12)) | (src << 12));
++
++    for (unsigned i = 0; i < 1000; i++) {
++        if (((hg_rd(base, off) >> 12) & 1u) == src &&
++            ((hg_rd(base, stat) >> 12) & 7u) == src + 1u) {
++            return true;
++        }
++        delay(1);
++    }
++
++    printf("HERO2LTE V37: mux timeout %#x src %u status %#x\n",
++        off, src, hg_rd(base, stat));
++    return false;
+ }
+ 
+ static const struct {
+@@ -2651,21 +2664,28 @@
+ } hc;
+ 
+ /* Over to BUS_PLL / 2 (528 MHz) through the switch mux, the cores' own PLL stopped from feeding them. */
+-static void
++static bool
+ hc_to_switch(void)
+ {
+-	hg_wr(hc.top, 0x990, hg_rd(hc.top, 0x990) | 1);
+-	hg_wr(hc.top, 0x4f0, (hg_rd(hc.top, 0x4f0) & ~0xfu) | 1);
+-	hc_mux(hc.top, 0x380, 0);
+-	hc_mux(hc.mngs, 0x204, 1);
+-	hc_mux(hc.mngs, 0x208, 1);
+-}
+-
+-static void
++    hg_wr(hc.top, 0x990, hg_rd(hc.top, 0x990) | 1);
++    hg_wr(hc.top, 0x4f0,
++        (hg_rd(hc.top, 0x4f0) & ~0xfu) | 1);
++
++    if (!(hg_rd(hc.top, 0x990) & 1u) ||
++        (hg_rd(hc.top, 0x4f0) & 0xfu) != 1u) {
++        return false;
++    }
++
++    return hc_mux(hc.top, 0x380, 0) &&
++        hc_mux(hc.mngs, 0x204, 1) &&
++        hc_mux(hc.mngs, 0x208, 1);
++}
++
++static bool
+ hc_from_switch(void)
+ {
+-	hc_mux(hc.mngs, 0x208, 0);
+-	hc_mux(hc.mngs, 0x204, 0);
++    return hc_mux(hc.mngs, 0x208, 0) &&
++        hc_mux(hc.mngs, 0x204, 0);
+ }
+ 
+ /* MNGS_PLL relocked with these M/P/S (and bits 5, 26) while the cores run on the switch. */
+@@ -2677,7 +2697,9 @@
+ 	hg_wr(hc.mngs, 0x100, con0);
+ 	for (unsigned i = 0; i < 10000; i++) {
+ 		delay(1);
+-		if ((hg_rd(hc.mngs, 0x100) >> 29) & 1) {
++		uint32_t actual = hg_rd(hc.mngs, 0x100);
++		if ((actual & (1u << 29)) &&
++		    (actual & HC_PLL_BITS) == (bits & HC_PLL_BITS)) {
+ 			return true;
+ 		}
+ 	}
+@@ -2700,6 +2722,10 @@
+ 			printf("HEROLTE CPU: vdd_mngs %#x -> %#x failed (now %#x), left alone\n", now, hc.volt, set);
+ 			return false;
+ 		}
++	}
++	if (!herolte_apm_pmic_read(0x1d, &set) || set != hc.volt) {
++		hc.broken = true;
++		return false;
+ 	}
+ 	hg_wr(hc.sysreg, 0x314, 0x001091b9);    /* MNGS_EMA_CON for 900 mV and more */
+ 	hg_wr(hc.sysreg, 0x1040, 0);            /* MNGS_ASSIST_CON */
+@@ -2709,13 +2735,19 @@
+ 		    (hc_divs[i].off == 0x430 ? hc.promise : hc_divs[i].ratio));
+ 		delay(20);
+ 	}
+-	hc_to_switch();
++	if (!hc_to_switch()) {
++		hc.broken = true;
++		return false;
++	}
+ 	if (!hc_relock((hc.m << 16) | (3u << 8) | (1u << 5))) {
+ 		printf("HEROLTE CPU: MNGS_PLL did not lock (%#x): the cores stay on the switch\n", hg_rd(hc.mngs, 0x100));
+ 		hc.broken = true;
+ 		return false;
+ 	}
+-	hc_from_switch();
++	if (!hc_from_switch()) {
++		hc.broken = true;
++		return false;
++	}
+ 	hc.high = true;
+ 	return true;
+ }
+@@ -2725,12 +2757,13 @@
+ hc_go_low(void)
+ {
+ 	extern bool herolte_apm_mngs_voltage(uint8_t value);
+-	hc_to_switch();
++	if (!hc_to_switch()) {
++		hc.broken = true;
++		return false;
++	}
+ 	if (!hc_relock(hc.boot_pll)) {
+ 		printf("HEROLTE CPU: MNGS_PLL did not lock at the boot rate (%#x)\n", hg_rd(hc.mngs, 0x100));
+-		if (hc_relock((hc.m << 16) | (3u << 8) | (1u << 5))) {
+-			hc_from_switch();
+-		}
++		/* Keep supply voltage unchanged on transition failure. */
+ 		hc.broken = true;
+ 		return false;
+ 	}
+@@ -2738,7 +2771,10 @@
+ 		hg_wr(hc.mngs, hc_divs[i].off, hc.boot_div[i]);
+ 		delay(20);
+ 	}
+-	hc_from_switch();
++	if (!hc_from_switch()) {
++		hc.broken = true;
++		return false;
++	}
+ 	hc.high = false;
+ 	hg_wr(hc.sysreg, 0x314, hc.boot_ema);
+ 	hg_wr(hc.sysreg, 0x1040, hc.boot_assist);
+@@ -2841,8 +2877,16 @@
+ 
+ 	hc.high = false;
+ 	/* Do not arm transitions until this handset's OPP is verified. */
+-	hc.saved = false;
+-	printf("HERO2LTE POWER: V361 boot state captured; transitions disarmed\n");
++    uint32_t boost = 0, mifok = 0;
++    PE_parse_boot_argn("herov37boost", &boost, sizeof(boost));
++    PE_parse_boot_argn("herov37mifok", &mifok, sizeof(mifok));
++
++    hc.saved = boost == 1 && mifok == 1 &&
++        mhz == 1976 && volt == 0x67;
++
++    printf("HERO2LTE V37: governor %s, target %u MHz, %u uV\n",
++        hc.saved ? "armed" : "disarmed",
++        mhz, 300000u + volt * 6250u);
+ 
+     printf("HERO2LTE POWER: V361 ASV target %u MHz, %u uV\n",
+         mhz, 300000u + volt * 6250u);
+@@ -2920,9 +2964,10 @@
+ 	 * CURRENT_TEMP, bits 7:0, gave 44-49 C with the UI running. herohot=N, 80 C by default, back under N - 10.
+ 	 * herotmu=0: no TMU read at all (and no heat limit).
+ 	 */
+-	uint32_t hot = 80, tmu_on = 1;
++	uint32_t hot = 60, tmu_on = 1;
+ 	PE_parse_boot_argn("herohot", &hot, sizeof(hot));
+ 	PE_parse_boot_argn("herotmu", &tmu_on, sizeof(tmu_on));
++	if (hot > 60) hot = 60;
+ 	uint32_t cool = hot > 10 ? hot - 10 : 0;
+ 	if (!hc.saved) {
+ 		printf("HERO2LTE POWER: monitoring without clock changes\n");
+@@ -3077,10 +3122,13 @@
+ 					gov_low_ms += 200;
+ 				}
+ 			} else {
+-				idle_low = true;            /* invalid load data: request low */
++				idle_low = true;
++				gov_quiet_ms = 0;
+ 			}
+ 		}
+-		bool want_low = screen_off || hot_now || idle_low ||
++		bool want_low = off != 0 || screen_off || hot_now || idle_low ||
++		    herolte_fg_temp_dc <= 0 ||
++		    herolte_fg_temp_dc >= 400 ||
+ 		    c[0] <= 0 || c[1] <= 0 ||
+ 		    c[2] <= 0 || c[3] <= 0;
+ 		if (hc.saved && !hc.broken && want_low == hc.high) {

@@ -121,7 +121,9 @@ jobs:
               b"TOP %llums:",
               b"HERO2LTE POWER: V36 snapshot",
               b"HERO2LTE POWER: V361 ASV target",
-              b"HERO2LTE MIF: V361 channel"
+              b"HERO2LTE MIF: V361 channel",
+              b"HERO2LTE V37: governor",
+              b"HERO2LTE V37: mux timeout"
           ]
 
           missing = [m for m in required if m not in data]
@@ -212,6 +214,7 @@ jobs:
         if: always()
         run: |
           mkdir -p out
+          git rev-parse HEAD > out/SOURCE_COMMIT
           cp -R dxb/fakeroot/System/Library/Kernels/. out/ 2>/dev/null || true
           ls -la out
           (cd out && shasum -a 256 kernel.* > SHA256SUMS) || true
