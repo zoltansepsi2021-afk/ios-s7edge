@@ -1,0 +1,42 @@
+diff --git a/bsd/dev/herolte_gpu.c b/bsd/dev/herolte_gpu.c
+index a82d59c8e94d6a810cd58bd217218d7543e9174d..4ebcb3922c6a827cd475853f9c5173894df4dab6 100644
+--- a/bsd/dev/herolte_gpu.c
++++ b/bsd/dev/herolte_gpu.c
+@@ -22,6 +22,7 @@
+ #include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
+ #include <kern/processor.h>
++#include <kern/cpu_number.h>
+ #include <mach/processor_info.h>
+ #include <mach/machine.h>
+ 
+@@ -3653,9 +3654,9 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
+             recovery_tick = (recovery_tick + 1) % 10;
+             /* CPU recovery must not wait behind a long GPU job. */
+             if (hc.saved && (hc.uncertain || (hc.broken && hc.high)) && !recovery_tick &&
+-                current_processor() == cpu_to_processor(0)) (void)hc_go_low();
++                cpu_number() == 0) (void)hc_go_low();
+             if (low || mif < (hc.mhz == 2288 ? 1794u : 1539u)) {
+-                if (hc.saved && hc.high && !hc.broken && current_processor() == cpu_to_processor(0) && hc_go_low()) gov_switches++;
++                if (hc.saved && hc.high && !hc.broken && cpu_number() == 0 && hc_go_low()) gov_switches++;
+             }
+             if (raise) hv4_apollo_prepare();
+             bool ap_recover = hv4a.uncertain || (hv4a.broken && hv4a.high);
+@@ -3668,7 +3669,7 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
+                 if (other != PROCESSOR_NULL) {
+                     thread_bind(other);
+                     hg_msleep(1);
+-                    if (current_processor() == other) (void)hv4_apollo_transition(ap_up && !ap_recover);
++                    if (cpu_number() == 4) (void)hv4_apollo_transition(ap_up && !ap_recover);
+                     thread_bind(cpu_to_processor(0));
+                     hg_msleep(1);
+                 }
+@@ -3707,7 +3708,7 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
+                 want_low = true;
+         }
+ 		if (hc.saved && !hc.broken && !hc.uncertain && want_low == hc.high &&
+-            (!v4 || (current_processor() == cpu_to_processor(0) && (want_low || !recovery_tick)))) {
++            (!v4 || (cpu_number() == 0 && (want_low || !recovery_tick)))) {
+ 			bool ok = want_low ? hc_go_low() : hc_go_high();
+ 			if (ok) gov_switches++;
+ 			if (!gov || screen_off || hot_now || gov_switches <= 10) {
