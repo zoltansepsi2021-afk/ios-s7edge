@@ -1,0 +1,56 @@
+diff --git a/bsd/dev/herolte_gpu.c b/bsd/dev/herolte_gpu.c
+--- a/bsd/dev/herolte_gpu.c
++++ b/bsd/dev/herolte_gpu.c
+@@ -2699,7 +2699,8 @@
+ 		delay(1);
+ 		uint32_t actual = hg_rd(hc.mngs, 0x100);
+ 		if ((actual & (1u << 29)) &&
+-		    (actual & HC_PLL_BITS) == (bits & HC_PLL_BITS)) {
++		    (actual & 0x03ff3f07u) == (bits & 0x03ff3f07u)) {
++			printf("HERO2LTE V371: PLL verified %#x\n", actual);
+ 			return true;
+ 		}
+ 	}
+@@ -2707,6 +2708,8 @@
+ }
+ 
+ /* Voltage first (read back), then EMA, dividers, the switch, the PLL at the raised rate, back to it. */
++static bool hc_go_low(void);
++
+ static bool
+ hc_go_high(void)
+ {
+@@ -2740,7 +2743,9 @@
+ 		return false;
+ 	}
+ 	if (!hc_relock((hc.m << 16) | (3u << 8) | (1u << 5))) {
+-		printf("HEROLTE CPU: MNGS_PLL did not lock (%#x): the cores stay on the switch\n", hg_rd(hc.mngs, 0x100));
++		printf("HERO2LTE V371: boost rejected (%#x); attempting boot-clock recovery\n", hg_rd(hc.mngs, 0x100));
++		bool recovered = hc_go_low();
++		printf("HERO2LTE V371: recovery %s\n", recovered ? "complete" : "failed");
+ 		hc.broken = true;
+ 		return false;
+ 	}
+@@ -2770,6 +2775,13 @@
+ 	for (unsigned i = 0; i < HC_NDIVS; i++) {
+ 		hg_wr(hc.mngs, hc_divs[i].off, hc.boot_div[i]);
+ 		delay(20);
++		uint32_t mask = (1u << hc_divs[i].bits) - 1;
++		if ((hg_rd(hc.mngs, hc_divs[i].off) & mask) !=
++		    (hc.boot_div[i] & mask)) {
++			printf("HERO2LTE V371: divider recovery failed\n");
++			hc.broken = true;
++			return false;
++		}
+ 	}
+ 	if (!hc_from_switch()) {
+ 		hc.broken = true;
+@@ -2783,6 +2795,8 @@
+ 	delay(200);
+ 	if (!wrote || !herolte_apm_pmic_read(0x1d, &set) || set != hc.boot_volt) {
+ 		printf("HEROLTE CPU: vdd_mngs back to %#x failed (now %#x)\n", hc.boot_volt, set);
++		hc.broken = true;
++		return false;
+ 	}
+ 	return true;
+ }
