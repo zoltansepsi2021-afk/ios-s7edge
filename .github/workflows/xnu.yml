@@ -101,6 +101,35 @@ jobs:
         run: |
           set -o pipefail
           bash build.sh 2>&1 | tee ../build.log
+          python3 - <<'PYVERIFY'
+          import os
+          from pathlib import Path
+
+          if os.environ["MACHINE_CONFIG"] != "HEROLTE":
+              raise SystemExit(0)
+
+          name = "kernel." + os.environ["KERNEL_CONFIG"].lower() + ".herolte"
+          kernel = Path("fakeroot/System/Library/Kernels") / name
+          data = kernel.read_bytes()
+
+          required = [
+              b"monitoring without clock changes",
+              b"HEROLTE POWER: governor on",
+              b"NOTEFE ZC:",
+              b"HEROLTE AUDIO: timing mode",
+              b"HEROLTE AUDIO: late frames",
+              b"TOP %llums:",
+              b"HERO2LTE POWER: V36 snapshot"
+          ]
+
+          missing = [m for m in required if m not in data]
+
+          for marker in required:
+              print("PASS" if marker in data else "FAIL", marker.decode())
+
+          if missing:
+              raise SystemExit("Incomplete HEROLTE kernel: required features missing")
+          PYVERIFY
 
       # Logs need a GitHub sign-in to read; check-run annotations are public.
       # Publish the first errors and the log tail so failures can be read
@@ -135,6 +164,13 @@ jobs:
           print('::error title=build log tail::' + esc(tail[-30000:]))
           PY
           exit 1
+
+      - name: Upload full build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xnu-build-log-${{ matrix.runner }}
+          path: build.log
 
       - name: Package build tree for local compiles
         if: always()

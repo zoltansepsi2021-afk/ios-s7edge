@@ -14,7 +14,7 @@ index 96844ba..97613a3 100644
  #include <pexpert/pexpert.h>
  
  extern task_t proc_task(proc_t);
-@@ -79,6 +82,94 @@ sweet_sample_thread(__unused void *arg, __unused wait_result_t wr)
+@@ -79,6 +82,90 @@ sweet_sample_thread(__unused void *arg, __unused wait_result_t wr)
  	}
  }
  
@@ -37,12 +37,12 @@ index 96844ba..97613a3 100644
 +	if (task == TASK_NULL) {
 +		return PROC_RETURNED;
 +	}
-+	task_absolutetime_info_data_t ti = {0};
++	task_absolutetime_info_data_t ti;
 +	mach_msg_type_number_t count = TASK_ABSOLUTETIME_INFO_COUNT;
 +	if (task_info(task, TASK_ABSOLUTETIME_INFO, (task_info_t)&ti, &count) != KERN_SUCCESS) {
 +		return PROC_RETURNED;
 +	}
-+	uint64_t abs = ti.total_user + ti.total_system;
++	uint64_t abs = ti.total_user + ti.total_system + ti.threads_user + ti.threads_system;
 +	int pid = proc_pid(p);
 +	unsigned i = 0;
 +	while (i < sweet_top_n && sweet_top[i].pid != pid) {
@@ -66,23 +66,17 @@ index 96844ba..97613a3 100644
 +sweet_top_thread(__unused void *arg, __unused wait_result_t wr)
 +{
 +	static int chan;
-+	uint64_t previous_stamp = 0;
 +	for (;;) {
 +		(void)tsleep(&chan, PZERO, "sweettop", 5 * hz);
-+		uint64_t stamp = mach_absolute_time();
-+		uint64_t elapsed = stamp - previous_stamp;
-+		previous_stamp = stamp;
 +		for (unsigned i = 0; i < sweet_top_n; i++) {
 +			sweet_top[i].delta = 0;
 +		}
 +		proc_iterate(PROC_ALLPROCLIST, sweet_top_proc, NULL, NULL, NULL);
-+		if (sweet_top_gen++ == 0 || elapsed == 0) {
++		if (sweet_top_gen++ == 0) {
 +			continue;               /* the first pass only takes the baseline */
 +		}
 +		char line[400];
-+		uint64_t elapsed_ns = 0;
-+		absolutetime_to_nanoseconds(elapsed, &elapsed_ns);
-+		int len = snprintf(line, sizeof(line), "TOP %llums:", elapsed_ns / 1000000ull);
++		int len = snprintf(line, sizeof(line), "TOP 5s:");
 +		uint64_t total = 0;
 +		for (unsigned i = 0; i < sweet_top_n; i++) {
 +			total += sweet_top[i].delta;
@@ -97,19 +91,21 @@ index 96844ba..97613a3 100644
 +			if (best == SWEET_TOP_PROCS) {
 +				break;
 +			}
-+			/* Use matching absolute-time units for the ratio. */
-+			len += snprintf(line + len, sizeof(line) - len, " %s %llu%%", sweet_top[best].name, sweet_top[best].delta * 100ull / elapsed);
++			uint64_t ns = 0;
++			absolutetime_to_nanoseconds(sweet_top[best].delta, &ns);
++			len += snprintf(line + len, sizeof(line) - len, " %s %llu%%", sweet_top[best].name, ns / 50000000ull);
 +			sweet_top[best].delta = 0;
 +		}
-+		/* The sum excludes processes not sampled in both passes. */
-+		printf("%s | tracked %llu%%\n", line, total * 100ull / elapsed);
++		uint64_t tns = 0;
++		absolutetime_to_nanoseconds(total, &tns);
++		printf("%s | all %llu%% of 800%%\n", line, tns / 50000000ull);
 +	}
 +}
 +
  void
  sweet_sample_start(void)
  {
-@@ -86,6 +177,11 @@ sweet_sample_start(void)
+@@ -86,6 +173,11 @@ sweet_sample_start(void)
  	if (kernel_thread_start(sweet_sample_thread, NULL, &thread) == KERN_SUCCESS) {
  		thread_deallocate(thread);
  	}

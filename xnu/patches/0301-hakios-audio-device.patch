@@ -29,7 +29,7 @@ index a854c6c..0da4385 100644
  	printf("HEROLTE AUDIO: step: %s\n", what);
  	hg_wr(ha_wdt, 8, 0xffff);
  	hg_msleep(11000);
-@@ -2367,6 +2376,146 @@ ha_guard(vm_offset_t pmu)
+@@ -2367,6 +2376,117 @@ ha_guard(vm_offset_t pmu)
  	printf("HEROLTE AUDIO: watchdog armed, con %#x\n", hg_rd(ha_wdt, 0));
  }
  
@@ -45,8 +45,6 @@ index a854c6c..0da4385 100644
 +static volatile uint32_t ha_ring_in, ha_ring_out;
 +static uint64_t ha_ring_lost, ha_ring_short;
 +static vm_offset_t ha_i2s;
-+static int ha_sleep_on;
-+static int ha_tuned;
 +
 +static int
 +ha_dev_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
@@ -82,9 +80,6 @@ index a854c6c..0da4385 100644
 +			ha_ring_in++;
 +		}
 +	}
-+	if (__atomic_load_n(&ha_tuned, __ATOMIC_ACQUIRE)) {
-+		thread_wakeup(&ha_sleep_on);
-+	}
 +	return error;
 +}
 +
@@ -104,54 +99,30 @@ index a854c6c..0da4385 100644
 +static void
 +ha_feed_thread(__unused void *arg, __unused wait_result_t wr)
 +{
-+	int tuned = 0;
-+	PE_parse_boot_argn("heroaudio_timing", &tuned, sizeof(tuned));
-+	__atomic_store_n(&ha_tuned, tuned, __ATOMIC_RELEASE);
-+	uint64_t fraction = 0, late_frames = 0;
-+	uint32_t peak_queue = 0;
++	static int sleep_on;
 +	uint64_t last = mach_absolute_time(), told = last, played = 0;
-+	printf("HEROLTE AUDIO: timing mode %d\n", tuned);
 +	for (;;) {
 +		uint64_t now = mach_absolute_time();
 +		uint32_t due = (uint32_t)((now - last) * HA_RATE / 26000000u);
-+		if (tuned) {
-+			uint64_t scaled = (now - last) * HA_RATE + fraction;
-+			due = (uint32_t)(scaled / 26000000u);
-+			fraction = scaled % 26000000u;
-+			last = now;
-+			if (due > HA_FIFO_BURST && ha_ring_in != ha_ring_out) {
-+				late_frames += due - HA_FIFO_BURST;
-+			}
-+		} else {
-+			last += (uint64_t)due * 26000000u / HA_RATE;
-+		}
++		last += (uint64_t)due * 26000000u / HA_RATE;
 +		due = due > HA_FIFO_BURST ? HA_FIFO_BURST : due;        /* a late wake-up is a gap, not a FIFO overrun */
 +		uint32_t in = ha_ring_in, out = ha_ring_out;
-+		__asm__ volatile ("dmb ish" ::: "memory");
-+		if (in - out > peak_queue) {
-+			peak_queue = in - out;
-+		}
 +		ha_ring_short += (in != out && in - out < due) ? 1 : 0;
 +		while (due-- && in != out) {
 +			hg_wr(ha_i2s, 0x10, ha_ring[out % HA_RING_FRAMES]);
 +			out++;
 +			played++;
 +		}
-+		__asm__ volatile ("dmb ish" ::: "memory");
 +		ha_ring_out = out;
 +		if (now - told > 26000000u * 10u && played != 0) {
 +			printf("HEROLTE AUDIO: %llu frames played, %llu lost, %llu short; i2s con %#x fic %#x\n", played, ha_ring_lost, ha_ring_short,
 +			    hg_rd(ha_i2s, 0), hg_rd(ha_i2s, 8));
-+			if (tuned) {
-+				printf("HEROLTE AUDIO: late frames %llu, peak queued %u\n", late_frames, peak_queue);
-+			}
 +			told = now;
 +			played = 0;
-+			peak_queue = 0;
 +		}
 +		uint64_t deadline;
-+		clock_interval_to_deadline(in == out ? 2000 : (tuned ? 200 : 300), NSEC_PER_USEC, &deadline);
-+		(void)assert_wait_deadline(&ha_sleep_on, THREAD_UNINT, deadline);
++		clock_interval_to_deadline(in == out ? 2000 : 300, NSEC_PER_USEC, &deadline);
++		(void)assert_wait_deadline(&sleep_on, THREAD_UNINT, deadline);
 +		(void)thread_block(THREAD_CONTINUE_NULL);
 +	}
 +}
@@ -176,7 +147,7 @@ index a854c6c..0da4385 100644
  /* The I2S block is the codec's slave (CBM_CFM); its FIFO filled by hand for now. A sine at 440 Hz. */
  static void
  ha_tone(void)
-@@ -2377,7 +2526,9 @@ ha_tone(void)
+@@ -2377,7 +2497,9 @@ ha_tone(void)
  	vm_offset_t i2s = ml_io_map(0x11440000u, 0x1000);
  	vm_offset_t pins = ml_io_map(0x114b0000u, 0x1000);
  	ha_i2c = ml_io_map(HA_AMP_PINS_PA & ~0xfffu, 0x1000) + (HA_AMP_PINS_PA & 0xfffu);
@@ -187,7 +158,7 @@ index a854c6c..0da4385 100644
  	ha_step("PMU");
  	printf("HEROLTE AUDIO: PMU debug %#x, AUD domain %#x/%#x\n", hg_rd(pmu, 0xa00), hg_rd(pmu, 0x40c0), hg_rd(pmu, 0x40c4));
  	ha_step("MCLK");
-@@ -2436,7 +2587,12 @@ ha_tone(void)
+@@ -2436,7 +2558,12 @@ ha_tone(void)
  	ha_step("I2S active");
  	hg_wr(i2s, 0x00, (1u << 31) | 1u);      /* CON_ACTIVE */
  	printf("HEROLTE AUDIO: i2s con %#x mod %#x fic %#x\n", hg_rd(i2s, 0), hg_rd(i2s, 4), hg_rd(i2s, 8));
@@ -200,7 +171,7 @@ index a854c6c..0da4385 100644
  	/* A table of one 440 Hz period at 48 kHz (109 samples, close enough), low level. */
  	static int16_t wave[109];
  	int32_t a = 0, b = 2621;                /* a recurrence for a sine: c = 2 sin(pi f/fs) in 1/32768 */
-@@ -2460,7 +2616,7 @@ ha_tone(void)
+@@ -2460,7 +2587,7 @@ ha_tone(void)
  		phase = (phase + 1) % 109;
  		sent++;
  	}
@@ -209,7 +180,7 @@ index a854c6c..0da4385 100644
  	hg_wr(i2s, 0x00, 1u << 31);
  	hg_wr(ha_wdt, 0, 0);
  }
-@@ -2517,6 +2673,7 @@ hg_audio_thread(void *arg, __unused wait_result_t wr)
+@@ -2517,6 +2644,7 @@ hg_audio_thread(void *arg, __unused wait_result_t wr)
  		printf("HEROLTE AUDIO: codec register %#x = %#x (%s), SPI status %#x\n", regs[i], value, ok ? "read" : "TIMEOUT", hg_rd(ha_spi, 0x14));
  	}
  	if ((int)(uintptr_t)arg >= 2) {
