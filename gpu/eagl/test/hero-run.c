@@ -205,6 +205,23 @@ text_of(id object)
 
 /* A forked child has no mach ports, so no log of its own: it writes here and the parent logs it. */
 static int census_fd = -1;
+#define LS_DB_DONE DROP_DIR "database2.done"
+#define LS_DB_ATTEMPTED DROP_DIR "database2.attempted"
+
+static int
+record_ls_db_marker(const char *path)
+{
+   int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0644);
+   if (fd < 0)
+      return 0;
+   if (fsync(fd) != 0) {
+      close(fd);
+      unlink(path);
+      return 0;
+   }
+   close(fd);
+   return 1;
+}
 
 static id
 send0(id target, const char *selector)
@@ -311,22 +328,22 @@ extension_census(void)
       "com.apple.PhotosUIPrivate.PhotosPosterProvider",
    };
    /* LaunchServices is told once of the system's bundles: DataMigration, which does it on a real phone, is skipped
-    * on this image (herolte-tune-ios-root.sh). The parent marks it done when this child has lived through it.
-    * Done again since the kernel answers AMFI's request 0x60: only now does LaunchServices know the extension points. */
-   int first_time = access(DROP_DIR "database2.done", F_OK) != 0;
+    * on this image (herolte-tune-ios-root.sh). Record the attempt before asking lsd to rebuild so a killed
+    * lsd cannot trigger the same expensive request on every boot. The parent records success separately. */
    alarm(0);
    sleep(60);
    run_ls_migrator();
    alarm(300);
    dlopen("/System/Library/Frameworks/CoreServices.framework/CoreServices", RTLD_NOW);
    tell_ls_of_posters();
+   int rebuild = access(LS_DB_DONE, F_OK) != 0 && record_ls_db_marker(LS_DB_ATTEMPTED);
    if (setgid(501) != 0 || setuid(501) != 0)
       dprintf(census_fd, "cannot become mobile\n");
    dlopen("/System/Library/Frameworks/CoreServices.framework/CoreServices", RTLD_NOW);
    id workspace = objc_getClass("LSApplicationWorkspace") ?
       ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("LSApplicationWorkspace"), sel_registerName("defaultWorkspace")) : nil;
-   dprintf(census_fd, "workspace %s; first time %d\n", text_of(workspace), first_time);
-   if (workspace && first_time) {
+   dprintf(census_fd, "workspace %s; rebuild requested %d\n", text_of(workspace), rebuild);
+   if (workspace && rebuild) {
       BOOL rebuilt = ((BOOL (*)(id, SEL, BOOL, BOOL, BOOL))objc_msgSend)(workspace,
          sel_registerName("_LSPrivateRebuildApplicationDatabasesForSystemApps:internal:user:"), YES, YES, YES);
       dprintf(census_fd, "database rebuilt: %d\n", rebuilt);
@@ -363,6 +380,9 @@ census_drain(void)
    while ((end = strchr(line, '\n'))) {
       *end = 0;
       herodrm_log("hero-run: extensions: %s", line);
+      if (strcmp(line, "database rebuilt: 1") == 0 && !record_ls_db_marker(LS_DB_DONE) &&
+          access(LS_DB_DONE, F_OK) != 0)
+         herodrm_log("hero-run: extensions: could not save rebuild completion");
       done += (end - line) + 1;
       line = end + 1;
    }
@@ -499,7 +519,8 @@ remove_ls_db_once(void)
    if (access(LS_DB_GONE, F_OK) == 0)
       return;
    close(open(LS_DB_GONE, O_WRONLY | O_CREAT, 0644));
-   unlink(DROP_DIR "database2.done");
+   unlink(LS_DB_DONE);
+   unlink(LS_DB_ATTEMPTED);
    time_t start = time(NULL);
    int removed = remove_ls_db_in("/private/var", 9);
    herodrm_log("hero-run: LS database: %d files removed in %ld s; the NEXT boot has it made anew", removed,
@@ -1295,6 +1316,8 @@ main(int main_argc, char **main_argv)
    herodrm_log("hero-run: test started, pid %d", pid);
    int status = 0;
    for (int i = 0; i < 1800; i++) {
+      if (census > 0 && i % 10 == 0)
+         census_drain();
       if (waitpid(pid, &status, WNOHANG) == pid)
          break;
       if (i == 1799) {
@@ -1337,9 +1360,6 @@ main(int main_argc, char **main_argv)
       census_drain();
       herodrm_log("hero-run: extensions: the child ended with status %#x", census_status);
       census_over = 1;
-      if (WIFEXITED(census_status) && WEXITSTATUS(census_status) == 0) {
-         close(open(DROP_DIR "database2.done", O_WRONLY | O_CREAT, 0644));
-      }
    }
    if (widgets_on)
       pthread_join(widgets, NULL);      /* (for as long as the phone runs, unless widgets.fg) */
