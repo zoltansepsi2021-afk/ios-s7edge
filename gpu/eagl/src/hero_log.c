@@ -18,6 +18,7 @@ static void *pump(void *arg) {
     (void)arg;
     char buf[1024], line[512];
     size_t len = 0;
+    unsigned frame_summaries = 0;
     long max = getenv("HERO_LOG_MAX") ? atol(getenv("HERO_LOG_MAX")) : 3000, sent = 0;
     const char *prog = getprogname();
     for (;;) {
@@ -32,6 +33,13 @@ static void *pump(void *arg) {
             if (c != '\n' && len < sizeof line - 1) { line[len++] = c; continue; }
             line[len] = 0;
             // herodrm_log() also prints its line to stderr: it is already in the kernel log.
+            if (strstr(line, "hakios-gl: frame ") &&
+                strstr(line, " GL calls, ") &&
+                !strstr(line, "error") && !strstr(line, "fail") &&
+                (++frame_summaries % 10) != 1) {
+                len = 0;
+                continue;
+            }
             if (len && strncmp(line, "herodrm: ", 9) != 0) {
                 if (sent < max) klog("%s: %s", prog, line);
                 else if (sent == max) klog("%s: further stderr lines dropped (HERO_LOG_MAX %ld)", prog, max);

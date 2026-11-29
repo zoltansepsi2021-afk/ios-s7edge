@@ -348,6 +348,10 @@ extension_census(void)
          sel_registerName("_LSPrivateRebuildApplicationDatabasesForSystemApps:internal:user:"), YES, YES, YES);
       dprintf(census_fd, "database rebuilt: %d\n", rebuilt);
    }
+   if (access(DROP_DIR "diagnostics.on", F_OK) != 0) {
+      ask_for_old_wallpaper();
+      return;
+   }
    Class records = objc_getClass("LSApplicationExtensionRecord");
    for (size_t i = 0; records && i < sizeof(known) / sizeof(known[0]); i++) {
       id error = nil;
@@ -1298,55 +1302,60 @@ main(int main_argc, char **main_argv)
    pthread_t devices;
    if (pthread_create(&devices, NULL, devices_start, NULL) == 0)
       pthread_detach(devices);
-   sleep(20);
-   load_env();
-   posix_spawn_file_actions_t fa;
-   posix_spawn_file_actions_init(&fa);
-   posix_spawn_file_actions_addopen(&fa, 1, OUT, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-   posix_spawn_file_actions_adddup2(&fa, 1, 2);
-   char *argv[] = { DROP_DIR "test", NULL };
-   pid_t pid;
-   struct timespec t0, t1;
-   clock_gettime(CLOCK_MONOTONIC, &t0);
-   int err = posix_spawn(&pid, argv[0], &fa, NULL, argv, environ);
-   if (err) {
-      herodrm_log("hero-run: spawn %s: error %d", argv[0], err);
-      return 1;
-   }
-   herodrm_log("hero-run: test started, pid %d", pid);
-   int status = 0;
-   for (int i = 0; i < 1800; i++) {
-      if (census > 0 && i % 10 == 0)
-         census_drain();
-      if (waitpid(pid, &status, WNOHANG) == pid)
-         break;
-      if (i == 1799) {
-         herodrm_log("hero-run: test still running after 180 s, killing it");
-         kill(pid, SIGKILL);
-         waitpid(pid, &status, 0);
+   if (access(DROP_DIR "diagnostics.on", F_OK) == 0) {
+      sleep(20);
+      load_env();
+      posix_spawn_file_actions_t fa;
+      posix_spawn_file_actions_init(&fa);
+      posix_spawn_file_actions_addopen(&fa, 1, OUT, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+      posix_spawn_file_actions_adddup2(&fa, 1, 2);
+      char *argv[] = { DROP_DIR "test", NULL };
+      pid_t pid;
+      struct timespec t0, t1;
+      clock_gettime(CLOCK_MONOTONIC, &t0);
+      int err = posix_spawn(&pid, argv[0], &fa, NULL, argv, environ);
+      if (err) {
+         herodrm_log("hero-run: spawn %s: error %d", argv[0], err);
+         return 1;
       }
-      usleep(100000);
-   }
-   clock_gettime(CLOCK_MONOTONIC, &t1);
+      herodrm_log("hero-run: test started, pid %d", pid);
+      int status = 0;
+      for (int i = 0; i < 1800; i++) {
+         if (census > 0 && i % 10 == 0)
+            census_drain();
+         if (waitpid(pid, &status, WNOHANG) == pid)
+            break;
+         if (i == 1799) {
+            herodrm_log("hero-run: test still running after 180 s, killing it");
+            kill(pid, SIGKILL);
+            waitpid(pid, &status, 0);
+         }
+         usleep(100000);
+      }
+      clock_gettime(CLOCK_MONOTONIC, &t1);
 
-   FILE *f = fopen(OUT, "r");
-   char line[700];
-   int n = 0;
-   while (f && fgets(line, sizeof(line), f) && n < MAX_LINES) {
-      line[strcspn(line, "\n")] = 0;
-      if (strncmp(line, "herodrm: ", 9) == 0)     /* already in the log */
-         continue;
-      herodrm_log("| %s", line);
-      n++;
+      FILE *f = fopen(OUT, "r");
+      char line[700];
+      int n = 0;
+      while (f && fgets(line, sizeof(line), f) && n < MAX_LINES) {
+         line[strcspn(line, "\n")] = 0;
+         if (strncmp(line, "herodrm: ", 9) == 0)     /* already in the log */
+            continue;
+         herodrm_log("| %s", line);
+         n++;
+      }
+      if (f)
+         fclose(f);
+      if (WIFSIGNALED(status))
+         herodrm_log("hero-run: test killed by signal %d after %.1f s", WTERMSIG(status),
+                     (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9);
+      else
+         herodrm_log("hero-run: test exited with %d after %.1f s", WEXITSTATUS(status),
+                     (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9);
+   } else {
+      herodrm_log("hero-run: EAGL diagnostic disabled");
    }
-   if (f)
-      fclose(f);
-   if (WIFSIGNALED(status))
-      herodrm_log("hero-run: test killed by signal %d after %.1f s", WTERMSIG(status),
-                  (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9);
-   else
-      herodrm_log("hero-run: test exited with %d after %.1f s", WEXITSTATUS(status),
-                  (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9);
+
    if (census > 0) {
       /* Line by line as they come: the phone may go to TWRP before the child ends. */
       int census_status = 0;
