@@ -1,0 +1,815 @@
+diff --git a/bsd/dev/herolte_gpu.c b/bsd/dev/herolte_gpu.c
+index fc273effa923c6c9f7a071494814f22da59da3a2..a82d59c8e94d6a810cd58bd217218d7543e9174d 100644
+--- a/bsd/dev/herolte_gpu.c
++++ b/bsd/dev/herolte_gpu.c
+@@ -425,36 +425,125 @@ hg_clock_report(void)
+ 	    c1 - c0, us, us ? (c1 - c0) / us : 0);
+ }
+ 
+-/* V4: shared MIF PLL and four channel muxes, read-only. Samsung's
+- * S5E8890-cmu.c uses MIF_CLK_CTRL0 (TOP + 0x1080), PLL1419x (52 MHz
+- * numerator). This is a clock preflight, not a DRAM timing validator. */
++/* V5 review: ECT 005r clock rows and physical per-channel clock status.
++ * S5E8890-cmu.c waits on the four submuxes when changing the TOP MIF
++ * request. Verify the effective paths, never write memory clocks.
++ * This validates the clock tree, not DRAM timing or electrical margin. */
++static const struct {
++    unsigned mhz, pms, pclk_mux, hpm_mux, pclk_div, hpm_div, smc_mux, smc_div;
++    uint8_t top_mux[5], top_div[5];
++} hv5_mif_rows[] = {
++    {1794, 0xcf0300u, 2, 2, 3, 2, 3, 1, {0,0,0,0,1}, {0,1,3,7,0}},
++    {1716, 0xc60300u, 2, 2, 3, 2, 3, 1, {0,0,0,0,1}, {0,1,3,7,0}},
++    {1539, 0x1280500u, 2, 2, 3, 2, 3, 1, {0,0,0,0,1}, {0,1,3,7,0}},
++    {1352, 0x9c0300u, 2, 2, 3, 2, 3, 1, {1,1,1,0,2}, {0,1,3,7,0}},
++    {1144, 0x840300u, 2, 2, 3, 1, 3, 1, {2,1,1,0,2}, {0,1,3,7,0}},
++    {1014, 0x750300u, 2, 2, 3, 1, 3, 1, {0,0,0,0,0}, {1,3,7,7,0}},
++    {845, 0xc30301u, 2, 2, 3, 1, 3, 1, {1,1,1,0,0}, {1,3,7,7,0}},
++};
++
++static bool
++hv5_mif_mux_ok(vm_offset_t b, unsigned sel, unsigned stat, unsigned width, unsigned want)
++{
++    unsigned mask = (1u << width) - 1u;
++    unsigned smask = (1u << (1u << width)) - 1u;
++    return ((hg_rd(b, sel) >> 12) & mask) == want &&
++        ((hg_rd(b, stat) >> 12) & smask) == (1u << want);
++}
++
++static bool
++hv5_mif_div_ok(vm_offset_t b, unsigned off, unsigned mask, unsigned want)
++{
++    return (hg_rd(b, off) & (mask | (1u << 25))) == want;
++}
++
+ static unsigned
+ hv4_mif_mhz(void)
+ {
+     static vm_offset_t cmu_top, ch[4];
+     static const uint32_t pa[] = {0x10850000u, 0x10950000u, 0x10a50000u, 0x10b50000u};
++    static const unsigned top_sel[] = {0x24c,0x244,0x250,0x254,0x248};
++    static const unsigned top_div[] = {0x3ac,0x3a4,0x3b0,0x3b4,0x3a8};
++    static const unsigned top_width[] = {3,2,2,2,3};
++    static unsigned previous_reason = ~0u, previous_rate = ~0u, previous_channel = ~0u;
++    const uint32_t pll_mask = 0xa3ff3f07u;
++    unsigned reason = 0, rate = 0, row = 0, channel = 0;
++    uint32_t top_pll = 0, top_mux = 0, top_aclk = 0, first = 0;
+     if (!cmu_top) cmu_top = ml_io_map(0x10570000u, 0x2000);
+-    if (!cmu_top) return 0;
+-    uint32_t pll = hg_rd(cmu_top, 0x1080);
+-    unsigned m = (pll >> 16) & 0x3ff, p = (pll >> 8) & 0x3f, q = pll & 7;
+-    if ((pll & 0xa0000000u) != 0xa0000000u || !m || !p ||
+-        ((hg_rd(cmu_top, 0x1088) >> 12) & 1u) != 1u ||
+-        ((hg_rd(cmu_top, 0x1090) >> 12) & 1u) != 0u) return 0;
+-    for (unsigned i = 0; i < 4; i++) {
+-        if (!ch[i]) ch[i] = ml_io_map(pa[i], 0x1000);
+-        if (!ch[i]) return 0;
+-        if (((hg_rd(ch[i], 0x600) >> 12) & 3u) != 2u ||
+-            ((hg_rd(ch[i], 0x608) >> 12) & 3u) != 1u) return 0;
++    if (!cmu_top) { reason = 1; goto out; }
++    top_pll = hg_rd(cmu_top, 0x1080);
++    top_mux = hg_rd(cmu_top, 0x1088);
++    top_aclk = hg_rd(cmu_top, 0x1090);
++    for (channel = 0; channel < 4; channel++) {
++        if (!ch[channel]) ch[channel] = ml_io_map(pa[channel], 0x1000);
++        if (!ch[channel]) { reason = 2; goto out; }
++        uint32_t pll = hg_rd(ch[channel], 0x100);
++        if (!channel) first = pll;
++        if ((pll & 0xa0000000u) != 0xa0000000u ||
++            (pll & pll_mask) != (first & pll_mask) ||
++            !hv5_mif_mux_ok(ch[channel], 0x200, 0x600, 1, 1) ||
++            !hv5_mif_mux_ok(ch[channel], 0x208, 0x608, 1, 0)) {
++            reason = 3; goto out;
++        }
++    }
++    for (; row < sizeof(hv5_mif_rows)/sizeof(hv5_mif_rows[0]); row++)
++        if ((first & pll_mask) == (0xa0000000u | hv5_mif_rows[row].pms)) break;
++    if (row == sizeof(hv5_mif_rows)/sizeof(hv5_mif_rows[0])) { reason = 4; goto out; }
++    /* A conflicting, enabled/locked TOP PLL is not accepted. A missing
++     * request readback is not treated as a measured clock: the four
++     * matching active PLLs and the ECT row are the evidence instead. */
++    if ((top_pll & 0xa0000000u) == 0xa0000000u &&
++        (top_pll & pll_mask) != (first & pll_mask)) { reason = 5; goto out; }
++    for (channel = 0; channel < 4; channel++) {
++        vm_offset_t b = ch[channel];
++        if (!hv5_mif_mux_ok(b, 0x210, 0x610, 2, hv5_mif_rows[row].pclk_mux) ||
++            !hv5_mif_mux_ok(b, 0x214, 0x614, 2, hv5_mif_rows[row].hpm_mux) ||
++            !hv5_mif_mux_ok(b, 0x218, 0x618, 2, hv5_mif_rows[row].smc_mux) ||
++            !hv5_mif_div_ok(b, 0x400, 7, hv5_mif_rows[row].pclk_div) ||
++            !hv5_mif_div_ok(b, 0x408, 3, hv5_mif_rows[row].hpm_div) ||
++            !hv5_mif_div_ok(b, 0x404, 7, hv5_mif_rows[row].smc_div)) {
++            reason = 6; goto out;
++        }
++    }
++    for (unsigned i = 0; i < 5; i++) {
++        if (!hv5_mif_mux_ok(cmu_top, top_sel[i], top_sel[i]+0x300, top_width[i],
++            hv5_mif_rows[row].top_mux[i]) ||
++            !hv5_mif_div_ok(cmu_top, top_div[i], 15, hv5_mif_rows[row].top_div[i])) {
++            reason = 7; goto out;
++        }
++    }
++    /* All seven high ECT rows use BUS3_PLL = 1872 MHz. */
++    if ((hg_rd(cmu_top, 0x160) & pll_mask) != 0xa1200400u) { reason = 8; goto out; }
++    /* Re-read the active PLL path after traversing the clock tree. */
++    for (channel = 0; channel < 4; channel++) {
++        if ((hg_rd(ch[channel],0x100) & pll_mask) != (first & pll_mask) ||
++            !hv5_mif_mux_ok(ch[channel], 0x200, 0x600, 1, 1) ||
++            !hv5_mif_mux_ok(ch[channel], 0x208, 0x608, 1, 0)) {
++            reason = 9; goto out;
++        }
+     }
+-    /* ECT dvfs_mif pairs 3588 MHz PLL with 1794 MHz memory OPP. */
+-    unsigned mhz = 26u * m / (p << q);
+-    switch (mhz) {
+-    case 1794: case 1716: case 1539: case 1352:
+-    case 1144: case 1014: case 845:
+-        return mhz;
+-    default:
+-        return 0;
++    rate = hv5_mif_rows[row].mhz;
++out:
++    if (reason != previous_reason || rate != previous_rate || channel != previous_channel) {
++        printf("HERO2LTE V5 MIF: %u MHz reason %u channel %u local %#x TOP %#x/%#x/%#x\n",
++            rate, reason, channel, first, top_pll, top_mux, top_aclk);
++        if (reason == 6 && channel < 4) {
++            vm_offset_t b = ch[channel];
++            printf("HERO2LTE V5 MIF: channel %u mux %#x/%#x/%#x status %#x/%#x/%#x div %#x/%#x/%#x\n",
++                channel, hg_rd(b,0x210),hg_rd(b,0x214),hg_rd(b,0x218),hg_rd(b,0x610),hg_rd(b,0x614),hg_rd(b,0x618),
++                hg_rd(b,0x400),hg_rd(b,0x408),hg_rd(b,0x404));
++        }
++        if (reason == 7 || reason == 8) {
++            for (unsigned i = 0; i < 5; i++)
++                printf("HERO2LTE V5 MIF: TOP %#x sel %#x status %#x div %#x\n", top_sel[i],
++                    hg_rd(cmu_top,top_sel[i]),hg_rd(cmu_top,top_sel[i]+0x300),hg_rd(cmu_top,top_div[i]));
++            printf("HERO2LTE V5 MIF: BUS3 PLL %#x\n",hg_rd(cmu_top,0x160));
++        }
++        previous_channel = channel;
++        previous_reason = reason;
++        previous_rate = rate;
+     }
++    return rate;
+ }
+ 
+ /* ECT BUS0_PLL: 1056 MHz, M=528 P=13 S=0. TOP_MUX_SCLK_BUS0_PLL
+@@ -594,14 +683,35 @@ hv4_gpu_backup(void)
+         hv4_mux(g, 0x20c, 0x60c, 1, 1);
+ }
+ 
++static unsigned hv4_gpu_measured_mhz(void);
++
++static bool
++hv5_gpu_path_ok(bool high, unsigned *rate)
++{
++    vm_offset_t t = hv4g.top, g = hv4g.g3d;
++    const uint32_t mask = 0xa3ff3f07u;
++    uint32_t bits = high ? hv4g.target_pll : hv4g.boot_pll;
++    if ((hg_rd(t, 0x1e0) & mask) != (0xa0000000u | (bits & 0x03ff3f07u)) ||
++        !hv5_mif_mux_ok(g, 0x200, 0x600, 1, 1) ||
++        !hv5_mif_mux_ok(g, 0x20c, 0x60c, 1, 0) ||
++        !hv5_mif_div_ok(g, 0x400, 7, 0)) return false;
++    for (unsigned i = 0; i < 3; i++)
++        if (!hv5_mif_div_ok(g, hv4g_off[i], hv4g_mask[i], high ? hv4g.target_div[i] : hv4g.div[i])) return false;
++    unsigned measured = hv4_gpu_measured_mhz();
++    unsigned target = high ? hv4g.mhz : 260;
++    if (rate) *rate = measured;
++    return measured >= target - 8 && measured <= target + 8;
++}
++
+ static bool
+ hv4_gpu_restore(void)
+ {
+     vm_offset_t t = hv4g.top, g = hv4g.g3d;
+-    if (!hv4_gpu_backup() || !hv4_pll(t, 0x1e0, 0xe0, hv4g.boot_pll)) return false;
++    if ((hg_rd(t, 0x1e0) & 0xa3ff3f07u) != (hv4g.boot_pll & 0xa3ff3f07u) &&
++        (!hv4_gpu_backup() || !hv4_pll(t, 0x1e0, 0xe0, hv4g.boot_pll))) return false;
+     for (unsigned i = 0; i < 3; i++)
+         if (!hv4_div(g, hv4g_off[i], hv4g_mask[i], hv4g.div[i])) return false;
+-    if (!hv4_mux(g, 0x20c, 0x60c, 1, 0)) return false;
++    if (!hv4_mux(g, 0x20c, 0x60c, 1, 0) || !hv5_gpu_path_ok(false, NULL)) return false;
+     hv4g.high = false;
+     return true;
+ }
+@@ -663,19 +773,24 @@ hv4_gpu_transition(bool high)
+     extern bool herolte_apm_g3d_voltage(uint8_t value);
+     vm_offset_t t = hv4g.top, g = hv4g.g3d;
+     uint8_t rail = 0;
+-    if (!hv4g.ready || hv4g.broken || high == hv4g.high) return true;
+-    if (!hv4_gpu_normal_supply()) goto voltage_fail;
++    if (!hv4g.ready || hv4g.broken) return false;
++    if (high == hv4g.high) return true;
++    if (!hv4_gpu_normal_supply()) {
++        if (hv4g.high) goto clock_fail;
++        return false; /* transient before any writes */
++    }
+     if (!hv4g.boot_rail_saved) {
+         /* Do not assume a write selector from another board. */
+         if (!herolte_apm_pmic_read(0x26, &rail) || rail != 0x30) {
+-            hv4g.broken = hv4g.recovered = true;
++            hv4g.broken = true;
++            hv4g.recovered = hv5_gpu_path_ok(false, NULL);
+             printf("HERO2LTE V4: GPU boot core rail unexpected; no clock changes\n");
+             return false;
+         }
+         hv4g.boot_volt = rail;
+         if (hv4g.buck11 && !hv4_gpu_mem_read(&hv4g.boot_mem)) {
+             printf("HERO2LTE V4: BUCK11 GPIO mode or boot selector rejected\n");
+-            goto voltage_fail;
++            return false;
+         }
+         hv4g.boot_rail_saved = true;
+     }
+@@ -701,8 +816,8 @@ hv4_gpu_transition(bool high)
+             if (!hv4_div(g, hv4g_off[i], hv4g_mask[i], hv4g.target_div[i])) goto clock_fail;
+         if (!hv4_gpu_backup() || !hv4_pll(t, 0x1e0, 0xe0, hv4g.target_pll) ||
+             !hv4_mux(g, 0x20c, 0x60c, 1, 0)) goto clock_fail;
+-        unsigned measured = hv4_gpu_measured_mhz();
+-        if (measured + 8u < hv4g.mhz || measured > hv4g.mhz + 8u) {
++        unsigned measured = 0;
++        if (!hv5_gpu_path_ok(true, &measured)) {
+             printf("HERO2LTE V4: GPU measurement %u vs %u MHz rejected\n", measured, hv4g.mhz);
+             goto clock_fail;
+         }
+@@ -711,10 +826,6 @@ hv4_gpu_transition(bool high)
+         return true;
+     }
+     if (!hv4_gpu_restore()) goto clock_fail;
+-    {
+-        unsigned measured = hv4_gpu_measured_mhz();
+-        if (measured < 252 || measured > 268) goto clock_fail;
+-    }
+     /* Only lower the core supply after the original clock is verified. */
+     if (!hv4_gpu_normal_supply() || !herolte_apm_g3d_voltage(hv4g.boot_volt)) goto voltage_fail;
+     delay(200);
+@@ -731,8 +842,8 @@ clock_fail:
+     return false;
+ voltage_fail:
+     hv4g.broken = true;
+-    hv4g.recovered = !hv4g.high; /* PLL was not touched by this failure path */
+-    printf("HERO2LTE V4: GPU voltage verification failed; no clock change\n");
++    hv4g.recovered = hv4g.high ? hv4_gpu_restore() : hv5_gpu_path_ok(false, NULL);
++    printf("HERO2LTE V5: GPU voltage verification failed; boot clock %s\n", hv4g.recovered ? "verified" : "unverified");
+     return false;
+ }
+ 
+@@ -2401,7 +2512,7 @@ notefe_brightness_get(void)
+ static bool
+ hgp_draw_locked(int s, uint32_t off, uint32_t stride, uint32_t w, uint32_t h)
+ {
+-	if (hgp_state != 1 || s < 0 || s >= (int)HGP_SLOTS || w == 0 || h == 0 ||
++	if (hg_up_state != 1 || hgp_state != 1 || s < 0 || s >= (int)HGP_SLOTS || w == 0 || h == 0 ||
+ 	    w > 0x10000 || h > 0x10000) {
+ 		return false;
+ 	}
+@@ -2885,7 +2996,7 @@ static const struct {
+  * (hc_go_low), and up again to herocpu_mhz (hc_go_high). Only the power thread (hg_power_thread) moves them after boot.
+  */
+ static struct {
+-	bool saved, high, broken;
++	bool saved, high, broken, uncertain;
+ 	uint32_t boot_pll, boot_div[HC_NDIVS], boot_ema, boot_assist;
+ 	uint8_t boot_volt;
+ 	uint32_t mhz, m;
+@@ -2899,10 +3010,11 @@ hc_to_switch(void)
+ {
+     uint32_t v4 = 0;
+     PE_parse_boot_argn("herov4", &v4, sizeof(v4));
+-    if (v4 && hv4_bus0_mhz(hc.top, false) != 1056) return false;
++    unsigned parent = v4 ? hv4_bus0_mhz(hc.top, true) : 1056;
++    if (parent != 528 && parent != 1056) return false;
+     hg_wr(hc.top, 0x990, hg_rd(hc.top, 0x990) | 1);
+     if (!(hg_rd(hc.top, 0x990) & 1u) ||
+-        !hv4_div(hc.top, 0x4f0, 15, 1)) {
++        !hv4_div(hc.top, 0x4f0, 15, parent / 528 - 1)) {
+         return false;
+     }
+ 
+@@ -2937,107 +3049,97 @@ hc_relock(uint32_t bits)
+ 	return false;
+ }
+ 
+-/* Voltage first (read back), then EMA, dividers, the switch, the PLL at the raised rate, back to it. */
+-static bool hc_go_low(void);
+-
++/* V5: verify the active path before lowering a rail. Recovery may be
++ * attempted after a partially completed transition. An uncertain clock
++ * is never interpreted as the low OPP, and a fault inhibits future raises. */
+ static bool
+-hc_go_high(void)
++hc_pll_ok(uint32_t bits)
+ {
+-	extern bool herolte_apm_mngs_voltage(uint8_t value);
+-	uint8_t now = 0, set = 0;
+-	if (!herolte_apm_pmic_read(0x1d, &now)) {
+-		return false;
+-	}
+-	if (now < hc.volt) {
+-		bool wrote = herolte_apm_mngs_voltage(hc.volt);
+-		delay(200);
+-		if (!wrote || !herolte_apm_pmic_read(0x1d, &set) || set != hc.volt) {
+-			printf("HEROLTE CPU: vdd_mngs %#x -> %#x failed (now %#x), left alone\n", now, hc.volt, set);
+-			return false;
+-		}
+-	}
+-	if (!herolte_apm_pmic_read(0x1d, &set) || set != hc.volt) {
+-		hc.broken = true;
+-		return false;
+-	}
+-	hg_wr(hc.sysreg, 0x314, 0x001091b9);    /* MNGS_EMA_CON for 900 mV and more */
+-	hg_wr(hc.sysreg, 0x1040, 0);            /* MNGS_ASSIST_CON */
+-	for (unsigned i = 0; i < HC_NDIVS; i++) {
+-		uint32_t mask = (1u << hc_divs[i].bits) - 1;
+-        unsigned target = hc_divs[i].off == 0x430 ? hc.promise : hc_divs[i].ratio;
+-        if (!hv4_div(hc.mngs, hc_divs[i].off, mask, target)) {
+-            hc.broken = true;
+-            printf("HERO2LTE V4: Mongoose divider rejected %#x\n", hc_divs[i].off);
+-            return false;
+-        }
+-	}
+-	if (!hc_to_switch()) {
+-		hc.broken = true;
+-		return false;
+-	}
+-	if (!hc_relock((hc.m << 16) | (3u << 8) | (1u << 5))) {
+-		printf("HERO2LTE V371: boost rejected (%#x); attempting boot-clock recovery\n", hg_rd(hc.mngs, 0x100));
+-		bool recovered = hc_go_low();
+-		printf("HERO2LTE V371: recovery %s\n", recovered ? "complete" : "failed");
+-		hc.broken = true;
+-		return false;
+-	}
+-	if (!hc_from_switch()) {
+-        bool recovered = hc_go_low();
+-        printf("HERO2LTE V4: Mongoose mux recovery %s\n", recovered ? "complete" : "failed");
+-		hc.broken = true;
+-		return false;
+-	}
+-	hc.high = true;
+-	return true;
++    uint32_t a = hg_rd(hc.mngs, 0x100);
++    return (a & 0xa0000000u) == 0xa0000000u &&
++        (a & 0x03ff3f07u) == (bits & 0x03ff3f07u);
++}
++
++static bool
++hc_path_ok(bool high)
++{
++    uint32_t bits = high ? (hc.m << 16) | (3u << 8) | (1u << 5) : hc.boot_pll;
++    if (!hc_pll_ok(bits) || !hv5_mif_mux_ok(hc.mngs, 0x200, 0x600, 1, 1) ||
++        !hv5_mif_mux_ok(hc.mngs, 0x204, 0x604, 1, 0) ||
++        !hv5_mif_mux_ok(hc.mngs, 0x208, 0x608, 1, 0)) return false;
++    for (unsigned i = 0; i < HC_NDIVS; i++) {
++        unsigned mask = (1u << hc_divs[i].bits) - 1;
++        unsigned want = high ? (hc_divs[i].off == 0x430 ? hc.promise : hc_divs[i].ratio) : hc.boot_div[i] & mask;
++        if (!hv5_mif_div_ok(hc.mngs, hc_divs[i].off, mask, want)) return false;
++    }
++    return true;
+ }
+ 
+-/* Down to the bootloader's numbers: the switch, the PLL relocked as it was, its dividers, back to it, EMA, then the voltage. */
+ static bool
+ hc_go_low(void)
+ {
+-	extern bool herolte_apm_mngs_voltage(uint8_t value);
+-	if (!hc_to_switch()) {
+-		hc.broken = true;
+-		return false;
+-	}
+-	if (!hc_relock(hc.boot_pll)) {
+-		printf("HEROLTE CPU: MNGS_PLL did not lock at the boot rate (%#x)\n", hg_rd(hc.mngs, 0x100));
+-		/* Keep supply voltage unchanged on transition failure. */
+-		hc.broken = true;
+-		return false;
+-	}
+-	for (unsigned i = 0; i < HC_NDIVS; i++) {
+-		hg_wr(hc.mngs, hc_divs[i].off, hc.boot_div[i]);
+-		delay(20);
+-		uint32_t mask = (1u << hc_divs[i].bits) - 1;
+-		if ((hg_rd(hc.mngs, hc_divs[i].off) & mask) !=
+-		    (hc.boot_div[i] & mask)) {
+-			printf("HERO2LTE V371: divider recovery failed\n");
+-			hc.broken = true;
+-			return false;
+-		}
+-	}
+-	if (!hc_from_switch()) {
+-		hc.broken = true;
+-		return false;
+-	}
+-	hc.high = false;
+-	hg_wr(hc.sysreg, 0x314, hc.boot_ema);
+-	hg_wr(hc.sysreg, 0x1040, hc.boot_assist);
+-    if (hg_rd(hc.sysreg, 0x314) != hc.boot_ema || hg_rd(hc.sysreg, 0x1040) != hc.boot_assist) {
+-        hc.broken = true;
+-        return false;
++    extern bool herolte_apm_mngs_voltage(uint8_t value);
++    uint8_t set = 0;
++    /* If the boot PLL is already verified, avoid an unnecessary relock
++     * (e.g. failure halfway through selecting the backup mux). */
++    if (!hc_pll_ok(hc.boot_pll)) {
++        if (!hc_to_switch() || !hc_relock(hc.boot_pll)) goto clock_fail;
+     }
+-	uint8_t set = 0;
+-	bool wrote = herolte_apm_mngs_voltage(hc.boot_volt);
+-	delay(200);
+-	if (!wrote || !herolte_apm_pmic_read(0x1d, &set) || set != hc.boot_volt) {
+-		printf("HEROLTE CPU: vdd_mngs back to %#x failed (now %#x)\n", hc.boot_volt, set);
+-		hc.broken = true;
+-		return false;
+-	}
+-	return true;
++    for (unsigned i = 0; i < HC_NDIVS; i++) {
++        unsigned mask = (1u << hc_divs[i].bits) - 1;
++        if (!hv4_div(hc.mngs, hc_divs[i].off, mask, hc.boot_div[i] & mask)) goto clock_fail;
++    }
++    if (!hc_from_switch() || !hc_path_ok(false)) goto clock_fail;
++    hc.high = hc.uncertain = false;
++    hg_wr(hc.sysreg, 0x314, hc.boot_ema);
++    hg_wr(hc.sysreg, 0x1040, hc.boot_assist);
++    if (hg_rd(hc.sysreg, 0x314) != hc.boot_ema ||
++        hg_rd(hc.sysreg, 0x1040) != hc.boot_assist) goto rail_fail;
++    if (!herolte_apm_mngs_voltage(hc.boot_volt)) goto rail_fail;
++    delay(200);
++    if (!herolte_apm_pmic_read(0x1d, &set) || set != hc.boot_volt) goto rail_fail;
++    return true;
++clock_fail:
++    hc.uncertain = hc.broken = true;
++    printf("HERO2LTE V5: Mongoose boot clock recovery unverified; rail not lowered\n");
++    return false;
++rail_fail:
++    hc.broken = true;
++    printf("HERO2LTE V5: Mongoose boot clock verified; rail recovery unverified\n");
++    return false;
++}
++
++static bool
++hc_go_high(void)
++{
++    extern bool herolte_apm_mngs_voltage(uint8_t value);
++    uint8_t now = 0, set = 0;
++    unsigned parent = hv4_bus0_mhz(hc.top, true);
++    if (parent != 528 && parent != 1056) return false;
++    if (!hc_path_ok(false)) { hc.broken = hc.uncertain = true; return false; }
++    if (!herolte_apm_pmic_read(0x1d, &now)) return false;
++    if (now > hc.volt) { hc.broken = true; return false; }
++    if (now < hc.volt) {
++        if (!herolte_apm_mngs_voltage(hc.volt)) goto fail;
++        delay(200);
++    }
++    if (!herolte_apm_pmic_read(0x1d, &set) || set != hc.volt) goto fail;
++    hg_wr(hc.sysreg, 0x314, 0x001091b9);
++    hg_wr(hc.sysreg, 0x1040, 0);
++    if (hg_rd(hc.sysreg, 0x314) != 0x001091b9 || hg_rd(hc.sysreg, 0x1040) != 0) goto fail;
++    for (unsigned i = 0; i < HC_NDIVS; i++) {
++        unsigned mask = (1u << hc_divs[i].bits) - 1;
++        unsigned target = hc_divs[i].off == 0x430 ? hc.promise : hc_divs[i].ratio;
++        if (!hv4_div(hc.mngs, hc_divs[i].off, mask, target)) goto fail;
++    }
++    if (!hc_to_switch() || !hc_relock((hc.m << 16) | (3u << 8) | (1u << 5)) ||
++        !hc_from_switch() || !hc_path_ok(true)) goto fail;
++    hc.high = true;
++    return true;
++fail:
++    hc.broken = true;
++    printf("HERO2LTE V5: Mongoose raise rejected; boot recovery %s\n", hc_go_low() ? "verified" : "failed");
++    return false;
+ }
+ 
+ static void
+@@ -3070,7 +3172,10 @@ hc_prepare(void)
+ 		return;
+ 	}
+     if (!herolte_apm_pmic_read(0x1d, &now)) return;
+-	vm_offset_t top = ml_io_map(HC_TOP_PA, 0x1000), mngs = ml_io_map(HC_MNGS_PA, 0x1000), sysreg = ml_io_map(HC_SYSREG_PA, 0x2000);
++	if (!hc.top) hc.top = ml_io_map(HC_TOP_PA, 0x1000);
++    if (!hc.mngs) hc.mngs = ml_io_map(HC_MNGS_PA, 0x1000);
++    if (!hc.sysreg) hc.sysreg = ml_io_map(HC_SYSREG_PA, 0x2000);
++    vm_offset_t top = hc.top, mngs = hc.mngs, sysreg = hc.sysreg;
+ 	if (!top || !mngs || !sysreg) {
+ 		return;
+ 	}
+@@ -3121,7 +3226,7 @@ hc_prepare(void)
+ 	if ((con0 & HC_PLL_BITS) != (0xa1500302u & HC_PLL_BITS) ||
+ 	    !(con0 & (1u << 29)) || now != 0x3c ||
+ 	    hg_rd(mngs, 0x208) != 0x200000u ||
+-	    hg_rd(mngs, 0x608) != 0x1000u) {
++	    hg_rd(mngs, 0x608) != 0x1000u || !hc_path_ok(false)) {
+ 		printf("HERO2LTE POWER: V361 unexpected boot state, boost refused\n");
+ 		return;
+ 	}
+@@ -3137,19 +3242,14 @@ hc_prepare(void)
+     if (v4) {
+         unsigned mif = hv4_mif_mhz();
+         unsigned need = mhz == 2288 ? 1794 : mhz == 1976 ? 1539 : 0;
+-        if (mhz == 2288 && mif >= 1539 && mif < 1794) {
+-            mhz = hc.mhz = 1976;
+-            hc.m = 228;
+-            volt = hc.volt = 0x67;
+-            hc.promise = 5;
+-            need = 1539;
+-            printf("HERO2LTE V4 ECT: Mongoose 2288 requires MIF 1794; using 1976 candidate\n");
+-        }
+-        hc.saved = boost == 1 && need && mif >= need;
+-        printf("HERO2LTE V4: Mongoose %u MHz MIF %u/%u MHz %s (no override)\n",
+-            mhz, mif, need, hc.saved ? "armed" : "blocked");
++        /* saved means immutable boot snapshot and permitted target, not
++         * transient memory readiness. The power loop rechecks MIF. */
++        hc.saved = boost == 1 && need != 0;
++        printf("HERO2LTE V5: Mongoose %u MHz MIF %u/%u MHz %s\n",
++            mhz, mif, need, !hc.saved ? "disabled" : mif >= need ? "eligible" : "waiting");
+     } else {
+-        hc.saved = boost == 1 && mifok == 1 && mhz == 1976 && volt == 0x67;
++        hc.saved = false; /* legacy MIF override is not a V5 safety check */
++        (void)mifok;
+     }
+ 
+     printf("HERO2LTE V37: governor %s, target %u MHz, %u uV\n",
+@@ -3223,7 +3323,7 @@ hp_boot_mhz(void)
+ /* V4 Apollo controller: exact ECT 005r dvfs_little rows, reordered by
+  * Samsung CMU register offsets. No caller-supplied divider values. */
+ static struct {
+-    bool ready, high, broken;
++    bool ready, high, broken, uncertain;
+     vm_offset_t top, ap, sys;
+     uint32_t pll, ema;
+     uint8_t boot_volt, div[8], target[8];
+@@ -3239,11 +3339,11 @@ hv4_apollo_prepare(void)
+     static const uint8_t boot_div[] = {2,5,7,7,5,5,3,1};
+     static const uint8_t target_div[] = {2,5,9,9,5,5,4,1};
+     if (!herolte_apm_pmic_read(0x1f, &hv4a.boot_volt)) return;
+-    done = true;
+-    hv4a.top = ml_io_map(0x10570000u, 0x1000);
+-    hv4a.ap = ml_io_map(0x11900000u, 0x1000);
+-    hv4a.sys = ml_io_map(0x11940000u, 0x1000);
++    if (!hv4a.top) hv4a.top = ml_io_map(0x10570000u, 0x1000);
++    if (!hv4a.ap) hv4a.ap = ml_io_map(0x11900000u, 0x1000);
++    if (!hv4a.sys) hv4a.sys = ml_io_map(0x11940000u, 0x1000);
+     if (!hv4a.top || !hv4a.ap || !hv4a.sys) return;
++    done = true;
+     hv4a.pll = hg_rd(hv4a.ap, 0x100);
+     hv4a.ema = hg_rd(hv4a.sys, 0x320);
+     if ((hv4a.pll & 0xa3ff3f07u) != 0xa07b0300u || hv4a.boot_volt != 0x50 ||
+@@ -3266,58 +3366,84 @@ static bool
+ hv4_apollo_backup(void)
+ {
+     vm_offset_t t = hv4a.top, a = hv4a.ap;
+-    if (hv4_bus0_mhz(t, false) != 1056) return false;
++    unsigned parent = hv4_bus0_mhz(t, true);
++    if (parent != 528 && parent != 1056) return false;
+     hg_wr(t, 0x994, hg_rd(t, 0x994) | 1u);
+-    return (hg_rd(t, 0x994) & 1u) && hv4_div(t, 0x4f4, 15, 1) &&
++    return (hg_rd(t, 0x994) & 1u) && hv4_div(t, 0x4f4, 15, parent / 528 - 1) &&
+         hv4_mux(t, 0x384, 0x684, 2, 0) && hv4_mux(a, 0x204, 0x604, 1, 1) &&
+         hv4_mux(a, 0x208, 0x608, 1, 1);
+ }
+ 
++static bool
++hv5_apollo_pll_ok(bool high)
++{
++    uint32_t target = high ? ((183u << 16) | (3u << 8)) : hv4a.pll;
++    return (hg_rd(hv4a.ap, 0x100) & 0xa3ff3f07u) == (0xa0000000u | (target & 0x03ff3f07u));
++}
++
++static bool
++hv5_apollo_path_ok(bool high)
++{
++    vm_offset_t a = hv4a.ap;
++    if (!hv5_apollo_pll_ok(high) || !hv5_mif_mux_ok(a, 0x200, 0x600, 1, 1) ||
++        !hv5_mif_mux_ok(a, 0x208, 0x608, 1, 0) || !hv5_mif_div_ok(a, 0x400, 63, 0)) return false;
++    for (unsigned i = 0; i < 8; i++)
++        if (!hv5_mif_div_ok(a, 0x404 + 4*i, hv4a_mask[i], high ? hv4a.target[i] : hv4a.div[i])) return false;
++    return true;
++}
++
++static bool
++hv5_apollo_low(void)
++{
++    vm_offset_t a = hv4a.ap;
++    uint8_t read = 0;
++    if (!hv5_apollo_pll_ok(false) &&
++        (!hv4_apollo_backup() || !hv4_pll(a, 0x100, 0, hv4a.pll))) goto clock_fail;
++    for (unsigned i = 0; i < 8; i++)
++        if (!hv4_div(a, 0x404 + 4*i, hv4a_mask[i], hv4a.div[i])) goto clock_fail;
++    if (!hv4_mux(a, 0x208, 0x608, 1, 0) || !hv5_apollo_path_ok(false)) goto clock_fail;
++    hv4a.high = hv4a.uncertain = false;
++    hg_wr(hv4a.sys, 0x320, hv4a.ema);
++    if (hg_rd(hv4a.sys, 0x320) != hv4a.ema || !herolte_apm_pmic_write(0x1f, hv4a.boot_volt)) goto rail_fail;
++    delay(200);
++    if (!herolte_apm_pmic_read(0x1f, &read) || read != hv4a.boot_volt) goto rail_fail;
++    return true;
++clock_fail:
++    hv4a.uncertain = hv4a.broken = true;
++    printf("HERO2LTE V5: Apollo boot clock recovery unverified; rail not lowered\n");
++    return false;
++rail_fail:
++    hv4a.broken = true;
++    printf("HERO2LTE V5: Apollo boot clock verified; rail recovery unverified\n");
++    return false;
++}
++
+ static bool
+ hv4_apollo_transition(bool high)
+ {
+-    if (!hv4a.ready || hv4a.broken || high == hv4a.high) return true;
++    if (!hv4a.ready) return false;
++    if (!high) return hv5_apollo_low();
++    if (hv4a.broken || hv4a.high) return !hv4a.broken;
+     vm_offset_t a = hv4a.ap;
+     uint8_t read = 0;
+-    bool clock_touched = !high;
+-    if (high) {
+-        if (!herolte_apm_pmic_write(0x1f, 0x72)) goto fail;
+-        delay(200);
+-        if (!herolte_apm_pmic_read(0x1f, &read) || read != 0x72) goto fail;
+-        clock_touched = true;
+-        hg_wr(hv4a.sys, 0x320, 0x492); /* Samsung dfslittle_set_ema */
+-        if (hg_rd(hv4a.sys, 0x320) != 0x492) goto fail;
+-        for (unsigned i = 0; i < 8; i++)
+-            if (!hv4_div(a, 0x404 + 4*i, hv4a_mask[i], hv4a.target[i])) goto fail;
+-    }
+-    if (!hv4_apollo_backup()) goto fail;
+-    if (!hv4_pll(a, 0x100, 0, high ? ((183u << 16) | (3u << 8)) : hv4a.pll) ||
+-        !hv4_mux(a, 0x208, 0x608, 1, 0)) goto fail;
+-    if (!high) {
+-        for (unsigned i = 0; i < 8; i++)
+-            if (!hv4_div(a, 0x404 + 4*i, hv4a_mask[i], hv4a.div[i])) goto fail;
+-        hg_wr(hv4a.sys, 0x320, hv4a.ema);
+-        if (hg_rd(hv4a.sys, 0x320) != hv4a.ema ||
+-            !herolte_apm_pmic_write(0x1f, hv4a.boot_volt)) goto fail;
+-        delay(200);
+-        if (!herolte_apm_pmic_read(0x1f, &read) || read != hv4a.boot_volt) goto fail;
+-    }
+-    hv4a.high = high;
+-    printf("HERO2LTE V4: Apollo %u MHz PLL %#x\n", high ? 1586u : 1066u, hg_rd(a, 0x100));
++    if (!hv5_apollo_path_ok(false)) { hv4a.broken = hv4a.uncertain = true; return false; }
++    if (!herolte_apm_pmic_read(0x1f, &read)) return false;
++    if (read > 0x72) { hv4a.broken = true; return false; }
++    if (!herolte_apm_pmic_write(0x1f, 0x72)) goto fail;
++    delay(200);
++    if (!herolte_apm_pmic_read(0x1f, &read) || read != 0x72) goto fail;
++    hg_wr(hv4a.sys, 0x320, 0x492);
++    if (hg_rd(hv4a.sys, 0x320) != 0x492) goto fail;
++    for (unsigned i = 0; i < 8; i++)
++        if (!hv4_div(a, 0x404 + 4*i, hv4a_mask[i], hv4a.target[i])) goto fail;
++    if (!hv4_apollo_backup() || !hv4_pll(a, 0x100, 0, (183u << 16) | (3u << 8)) ||
++        !hv4_mux(a, 0x208, 0x608, 1, 0) || !hv5_apollo_path_ok(true)) goto fail;
++    hv4a.high = true;
++    printf("HERO2LTE V5: Apollo 1586 MHz PLL %#x\n", hg_rd(a, 0x100));
+     return true;
+ fail:
+-    if (clock_touched && hv4_apollo_backup() && hv4_pll(a, 0x100, 0, hv4a.pll)) {
+-        bool restored = true;
+-        for (unsigned i = 0; i < 8; i++)
+-            if (!hv4_div(a, 0x404 + 4*i, hv4a_mask[i], hv4a.div[i])) restored = false;
+-        if (restored && hv4_mux(a, 0x208, 0x608, 1, 0)) {
+-            hg_wr(hv4a.sys, 0x320, hv4a.ema);
+-            hv4a.high = false;
+-            printf("HERO2LTE V4 ECT: Apollo recovered boot clock\n");
+-        }
+-    }
+     hv4a.broken = true;
+-    printf("HERO2LTE V4: Apollo transition failed; no further voltage reduction\n");
++    printf("HERO2LTE V5: Apollo raise rejected; boot recovery %s\n", hv5_apollo_low() ? "verified" : "failed");
+     return false;
+ }
+ 
+@@ -3339,9 +3465,11 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
+ 	PE_parse_boot_argn("herohot", &hot, sizeof(hot));
+ 	PE_parse_boot_argn("herotmu", &tmu_on, sizeof(tmu_on));
+ 	if (hot > 60) hot = 60;
+-	uint32_t cool = hot > 10 ? hot - 10 : 0;
++	if (v4 && hot > 55) hot = 55;
++	uint32_t hysteresis = v4 ? 5 : 10;
++	uint32_t cool = hot > hysteresis ? hot - hysteresis : 0;
+ 	if (!hc.saved) {
+-		printf("HERO2LTE POWER: monitoring without clock changes\n");
++		printf("HERO2LTE POWER: waiting for baseline capture\n");
+ 	}
+ 	/* (the rate is changed from an A53, as at boot) */
+ 	thread_bind(cpu_to_processor(0));
+@@ -3362,7 +3490,7 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
+ 			    sensors & (1u << i) ? "" : " (not used)");
+ 		}
+ 	}
+-	printf("HEROLTE POWER: Mongoose to %u MHz with the screen off or the SoC at %u C (back under %u C)\n", hp_boot_mhz(), hot, cool);
++	printf("HERO2LTE V5 RC1: thermal downshift at %u C, resume below %u C; boot clock captured separately\n", hot, cool);
+ 	/*
+ 	 * Note FE 0469: herogov=1, a load governor. The big cores stayed at herocpu_mhz (high voltage) the whole time the
+ 	 * screen was on (heat; 2600 vs 2288 MHz made no difference to the UI, boot 19). Every 200 ms the four Mongoose
+@@ -3386,7 +3514,7 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
+ 	bool hot_now = false;
+ 	uint64_t last_log = 0;
+ 	int top = -1000, seen_max = -1000;
+-    unsigned v4_cool_samples = 0;
++    unsigned v4_cool_samples = 0, recovery_tick = 0, last_gate = ~0u;
+ 	bool v36_snapshot_done = false;
+ 	unsigned v36_snapshot_tries = 0;
+ 	vm_offset_t v36_mngs = 0;
+@@ -3403,6 +3531,9 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
+ 			if (!(sensors & (1u << i))) {
+ 				continue;
+ 			}
++			if (v4 && i >= 2 && !(hg_rd(tmu[i], 0x28) & (1u << 12))) {
++				continue;
++			}
+ 			int code = (int)(hg_rd(tmu[i], 0x40) & (v4 ? 0x1ffu : 0xffu));
+ 			int t = (code - e25[i]) * 60 / (e85[i] - e25[i]) + 25;
+ 			if (t > 0 && t < 130) {
+@@ -3412,8 +3543,8 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
+ 		}
+ 		seen_max = top > seen_max ? top : seen_max;
+ 		herolte_soc_top_c = top;
+-		if (gov && c[0] > 0 && c[1] > 0 &&
+-		    c[2] > 0 && c[3] > 0 && top < 50) {
++		if ((v4 || gov) && c[0] > 0 && c[1] > 0 &&
++		    c[2] > 0 && c[3] > 0 && top < (int)hot) {
+ 			hc_prepare();
+ 		}
+ 
+@@ -3507,14 +3638,41 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
+             bool valid = c[0] > 0 && c[1] > 0 && c[2] > 0 && c[3] > 0 &&
+                 herolte_fg_temp_dc > 0 && herolte_fg_temp_dc < 400;
+             unsigned mif = hv4_mif_mhz();
+-            bool low = !valid || off != 0 || hot_now || top >= 55;
+-            bool cool_sample = !low && top < 45;
++            bool low = !valid || off != 0 || hot_now || top >= (int)hot;
++            bool cool_sample = !low && top < (int)cool;
+             v4_cool_samples = cool_sample ? (v4_cool_samples < 10 ? v4_cool_samples + 1 : 10) : 0;
+             bool raise = v4_cool_samples >= 10;
+             bool bus_low = low || mif < 1014;
++            unsigned gate = (!valid ? 1u : 0u) | (off ? 2u : 0u) |
++                (hot_now ? 4u : 0u) | (!raise ? 8u : 0u) | (!mif ? 16u : 0u) |
++                (hc.saved ? 0u : 32u) | (hc.broken ? 64u : 0u);
++            if (gate != last_gate) {
++                printf("HERO2LTE V5: eligibility flags %#x MIF %u MHz SoC %d C sensors %#x\n", gate, mif, top, sensors);
++                last_gate = gate;
++            }
++            recovery_tick = (recovery_tick + 1) % 10;
++            /* CPU recovery must not wait behind a long GPU job. */
++            if (hc.saved && (hc.uncertain || (hc.broken && hc.high)) && !recovery_tick &&
++                current_processor() == cpu_to_processor(0)) (void)hc_go_low();
++            if (low || mif < (hc.mhz == 2288 ? 1794u : 1539u)) {
++                if (hc.saved && hc.high && !hc.broken && current_processor() == cpu_to_processor(0) && hc_go_low()) gov_switches++;
++            }
+             if (raise) hv4_apollo_prepare();
+-            if (hv4a.ready && !hv4a.broken && ((bus_low && hv4a.high) || (raise && !hv4a.high && !bus_low)))
+-                (void)hv4_apollo_transition(!bus_low);
++            bool ap_recover = hv4a.uncertain || (hv4a.broken && hv4a.high);
++            bool ap_down = bus_low && hv4a.high;
++            bool ap_up = raise && !hv4a.high && !bus_low && !hv4a.broken;
++            if (hv4a.ready && ((ap_recover && !recovery_tick) || (!hv4a.broken && (ap_down || ap_up)))) {
++                /* Change Apollo only from the other cluster. This is an
++                 * optional experimental OPP, not the initial V5 setting. */
++                processor_t other = cpu_to_processor(4);
++                if (other != PROCESSOR_NULL) {
++                    thread_bind(other);
++                    hg_msleep(1);
++                    if (current_processor() == other) (void)hv4_apollo_transition(ap_up && !ap_recover);
++                    thread_bind(cpu_to_processor(0));
++                    hg_msleep(1);
++                }
++            }
+             bool gpu_locked;
+             if (bus_low) {
+                 lck_mtx_lock(hg_mtx);
+@@ -3529,7 +3687,7 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
+                     (hg_rd(hg_gpu, JS_BASE(0) + 0x24) & 0xff) != 0x08 &&
+                     (hg_rd(hg_gpu, JS_BASE(1) + 0x24) & 0xff) != 0x08 &&
+                     (hg_rd(hg_gpu, JS_BASE(2) + 0x24) & 0xff) != 0x08 &&
+-                    ((bus_low && hv4g.high) || (raise && !hv4g.high && !bus_low) || hv4g.high)) {
++                    ((bus_low && hv4g.high) || (raise && !hv4g.high && !bus_low && !recovery_tick) || hv4g.high)) {
+                     uint8_t mem = 0, core = 0;
+                     bool gpu_low = bus_low || (hv4g.high && (!hv4_gpu_normal_supply() ||
+                         !herolte_apm_pmic_read(0x26, &core) || core < hv4g.volt ||
+@@ -3548,9 +3706,10 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
+             if (hc.saved && mif < (hc.mhz == 2288 ? 1794u : 1539u))
+                 want_low = true;
+         }
+-		if (hc.saved && !hc.broken && want_low == hc.high) {
++		if (hc.saved && !hc.broken && !hc.uncertain && want_low == hc.high &&
++            (!v4 || (current_processor() == cpu_to_processor(0) && (want_low || !recovery_tick)))) {
+ 			bool ok = want_low ? hc_go_low() : hc_go_high();
+-			gov_switches++;
++			if (ok) gov_switches++;
+ 			if (!gov || screen_off || hot_now || gov_switches <= 10) {
+ 				printf("HEROLTE POWER: Mongoose %s %u MHz (screen %s%s%s, SoC %d C)\n", ok ? "to" : "NOT to",
+ 				    want_low ? hp_boot_mhz() : hc.mhz, screen_off ? "off" : "on", hot_now ? ", hot" : "",
+@@ -3564,7 +3723,7 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
+ 			int b = herolte_fg_temp_dc;
+ 			printf("HEROLTE POWER: SoC %d C (big %d, little %d, GPU %d, ISP %d; most %d), battery reg %d.%u C, Mongoose %s, screen %s, "
+ 			    "switches %u\n", top, c[0], c[1], c[2], c[3], seen_max, b / 10, (unsigned)(b < 0 ? -b : b) % 10,
+-			    hc.high ? "up" : "down", off ? "off" : "on", gov_switches);
++			    hc.uncertain ? "unknown" : hc.high ? "up" : "down", off ? "off" : "on", gov_switches);
+ 			if (gov) {
+ 				printf("HEROLTE POWER: governor: low %u ms of the last minute; big cluster busy min %u mean %u max %u%%, %u ticks a "
+ 				    "sample\n", gov_low_ms, gov_n ? gov_min : 0, gov_n ? gov_sum / gov_n : 0, gov_max, gov_n ? gov_ticks / gov_n : 0);
+diff --git a/bsd/dev/herolte_touch.c b/bsd/dev/herolte_touch.c
+index 5ef3c46fcce91a4c14e8c33aaab903997f1c5af1..d56f7be5a8772c5894595a6fe82d6a5ac49b9e9a 100644
+--- a/bsd/dev/herolte_touch.c
++++ b/bsd/dev/herolte_touch.c
+@@ -500,7 +500,7 @@ bool herolte_apm_mngs_voltage(uint8_t value);
+ bool
+ herolte_apm_pmic_write(uint8_t reg, uint8_t value)
+ {
+-	return apm_pmic_write(reg, value);
++	return __atomic_load_n(&apm_ready, __ATOMIC_ACQUIRE) && apm_pmic_write(reg, value);
+ }
+ bool
+ herolte_apm_mngs_voltage(uint8_t value)
