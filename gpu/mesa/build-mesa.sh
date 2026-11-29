@@ -110,7 +110,7 @@ EOF
 # it every backboardd compiled QuartzCore's main fragment shader again, minutes on Midgard. Its directory is
 # MESA_SHADER_CACHE_DIR in /private/var/herolte/gl.env (backboardd runs as mobile).
 cd mesa
-[ -d build ] || meson setup -Dshader-cache-default=false build --cross-file ../ios-cross.txt \
+[ -d build ] || meson setup build --cross-file ../ios-cross.txt \
   --buildtype=release -Db_ndebug=true -Dprefix=/ \
   -Dgallium-drivers=softpipe,panfrost -Dvulkan-drivers= \
   -Dllvm=disabled -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dplatforms= \

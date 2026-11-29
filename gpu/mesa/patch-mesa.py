@@ -27,7 +27,6 @@ mesa = roots[0]
 pan = mesa / "src/gallium/drivers/panfrost"
 
 for name in [
-    "panfrost-disk-cache-darwin.patch",
     "panfrost-retain.patch"
 ]:
     patch = here / "v4" / name
@@ -102,16 +101,5 @@ bo.write_text(s)
 header.write_text(h)
 device.write_text(d)
 
-cache = pan / "pan_disk_cache.c"
-
-s = cache.read_text()
-s = s.replace("redwood-metal-cache", "herolte-shader-cache")
-s = s.replace('"64M"', '"32M"')
-
-assert "LC_UUID" in s
-assert "MESA_SHADER_CACHE_DIR" in s
-
-cache.write_text(s)
-
 print("V4 MESA: per-device 32 MiB buffer budget", flush=True)
-print("V4 MESA: persistent shader caching", flush=True)
+print("V4 MESA: existing AIR shader cache preserved", flush=True)
