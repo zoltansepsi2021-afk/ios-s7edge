@@ -1,0 +1,38 @@
+diff --git a/bsd/dev/herolte_gpu.c b/bsd/dev/herolte_gpu.c
+index 84c051152c73b3c4baea6e6941f5b075cefd3bc4..79c934884265f54df48f0b06d10842d7dc5f9c97 100644
+--- a/bsd/dev/herolte_gpu.c
++++ b/bsd/dev/herolte_gpu.c
+@@ -3468,10 +3468,10 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
+ 	 * (0331) The heat is the SoC's: the battery's TEMP stayed at 28.0 C for a whole session (boot-0330: written by the
+ 	 * host on Android, not measured). The TMUs read fine (boot-0330) and are calibrated by their own fuses, two points
+ 	 * as Samsung's exynos8890 data (25 and 85 C): TRIMINFO bits 7:0 the code at 25 C, 15:8 the code at 85 C; their
+-	 * CURRENT_TEMP, bits 7:0, gave 44-49 C with the UI running. herohot=N, 80 C by default, back under N - 10.
+-	 * herotmu=0: no TMU read at all (and no heat limit).
++	 * CURRENT_TEMP readings are decoded below. V5.2: herohot=N, default 72 C, cap 75 C.
++	 * herotmu=0: no TMU samples; missing samples prohibit CPU boost.
+ 	 */
+-	uint32_t hot = 60, tmu_on = 1;
++	uint32_t hot = 72, tmu_on = 1;
+     uint32_t v4 = 0, gpu_target = 0, apollo_target = 0;
+     PE_parse_boot_argn("herov4", &v4, sizeof(v4));
+     PE_parse_boot_argn("herogpu_mhz", &gpu_target, sizeof(gpu_target));
+@@ -3481,7 +3481,9 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
+     const bool apollo_dvfs = apollo_target == 1586;
+ 	PE_parse_boot_argn("herohot", &hot, sizeof(hot));
+ 	PE_parse_boot_argn("herotmu", &tmu_on, sizeof(tmu_on));
+-	if (hot > 60) hot = 60;
++	/* V5.2: factory ECT MNGS_QUAD permits 1976 MHz through 75 C.
++	 * Keep the cap below the first factory frequency reduction. */
++	if (hot > 75) hot = 75;
+ 	uint32_t hysteresis = v4 ? 5 : 10;
+ 	uint32_t cool = hot > hysteresis ? hot - hysteresis : 0;
+ 	if (!hc.saved) {
+@@ -3506,7 +3508,7 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
+ 			    sensors & (1u << i) ? "" : " (not used)");
+ 		}
+ 	}
+-	printf("HERO2LTE V5.1: thermal downshift at %u C, resume below %u C; GPU DVFS %u Apollo DVFS %u\n",
++	printf("HERO2LTE V5.1: thermal downshift at %u C, resume below %u C; GPU DVFS %u Apollo DVFS %u; V5.2 ceiling 75 C\n",
+         hot, cool, (unsigned)gpu_dvfs, (unsigned)apollo_dvfs);
+ 	/*
+ 	 * Note FE 0469: herogov=1, a load governor. The big cores stayed at herocpu_mhz (high voltage) the whole time the
