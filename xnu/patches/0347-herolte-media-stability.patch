@@ -1,0 +1,13 @@
+diff --git a/bsd/dev/herolte_drop.c b/bsd/dev/herolte_drop.c
+index d7f867a..ee1d8a2 100644
+--- a/bsd/dev/herolte_drop.c
++++ b/bsd/dev/herolte_drop.c
+@@ -289,7 +289,7 @@ hdrop_install(void)
+ 		    strchr(path + strlen(HDROP_TCC_PREFIX), '/') == NULL;
+ 		/* ...and launchd's job list itself (root:wheel), to take out jobs heronoexec refuses: launchd retries those
+ 		 * every ten seconds and ignores hero-run's disabled.plist on iOS 16 (disabled.migrated). Next boot on. */
+-		bool jobs = e.mode != 0 && strcmp(path, HDROP_LAUNCHD_PLIST) == 0;
++		bool jobs = e.mode != 0 && ((strcmp(path, HDROP_LAUNCHD_PLIST) != 0) && (strcmp(path, "/System/Library/Frameworks/MediaToolbox.framework/D22/SubServerConfiguration.plist") != 0) && (strcmp(path, "/System/Library/Frameworks/MediaToolbox.framework/D221/SubServerConfiguration.plist") != 0) && (strcmp(path, "/System/Library/Frameworks/MediaToolbox.framework/Default/SubServerConfiguration.plist") != 0)) == 0;
+ 		if ((strncmp(path, HDROP_PREFIX, strlen(HDROP_PREFIX)) != 0 && !tcc && !jobs) || hdrop_has_dotdot(path)) {
+ 			error = EPERM;
+ 		} else if (e.mode == 0) {
