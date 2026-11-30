@@ -40,6 +40,7 @@ jobs:
           grep -F 'V4 MESA: retention after AIR patches' build.log
           git rev-parse HEAD > out/SOURCE_COMMIT
           shasum -a 256 out/osmesa-test out/air_metal_test out/hero_metal_test out/hero_mtl_test out/metal/HeroMetal out/metal/Info.plist out/eagl_ca_test out/hero-run out/lib/* | tee out/SHA256SUMS
+          printf "%s\n" "$GITHUB_SHA" > out/SOURCE_COMMIT
       # Logs need a GitHub sign-in to read; check-run annotations are public.
       - name: Report build errors as annotations
         if: failure()

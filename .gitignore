@@ -23,3 +23,18 @@ nvram.txt*
 *.blob
 *.adt
 payload*.bin
+
+# Community: private inputs / outputs (never commit)
+/private/
+/artifacts/
+/ipsw/
+*.dmg
+*.sparseimage
+*.hcd
+*.im4p
+*.cdr
+root.img.gz*
+*.pem
+*.key
+.env
+.env.*

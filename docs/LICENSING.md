@@ -1,0 +1,7 @@
+# Licensing and distribution gate
+
+There is no new blanket license in this preparation. Retain every existing source notice and component license; the repository includes third-party components under different terms. Review XNU and imported upstream patches, Mesa, HakiOS and all other components individually. If a contribution has no clearly established redistribution grant, resolve it before public distribution. Do not assume a publicly accessible repository is automatically licensed for reuse.
+
+Do not publish Apple IPSWs, extracted iOS root images, dyld caches, Apple device trees, SDK private headers, KDK support binaries, proprietary vendor firmware, stock BOOT images or personal device dumps. The root workflows are private-only; local preparation is preferable. Kernel and Mesa artifacts also need a distribution review before public releases. A history/path audit is not a legal or secret-scanning certification. Review all branches, tags, old Actions artifacts, releases, LFS and deleted history before changing a repository's visibility. Prefer a separately audited source-only repository; keep the private build repository private.
+
+Credits: wardevsa/ios-a5xelte, Apple's open-source releases, blacktop/darwin-xnu-build, Mesa/Panfrost, HakiOS, and hardware research from Samsung/LineageOS. Bergamota and Scion are research references, not blanket permission to copy their code. See the original README and component license files.
