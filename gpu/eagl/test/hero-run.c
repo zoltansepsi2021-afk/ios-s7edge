@@ -418,7 +418,7 @@ migration_restore(void)
  * waiting for ever behind a black screen, so which ones are safe is found by trying.
  */
 static void
-disable_refused_jobs(void)
+disable_refused_jobs(int bt_ready)
 {
    static const char *const jobs[] = {
       "com.apple.bluetoothd", "com.apple.ReportCrash", "com.apple.analyticsd", "com.apple.aggregated",
@@ -432,13 +432,17 @@ disable_refused_jobs(void)
       return;
    }
    fputs("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\">\n<dict>\n", f);
-   for (size_t i = 0; i < count; i++)
-      fprintf(f, "\t<key>%s</key>\n\t<true/>\n", jobs[i]);
+   for (size_t i = 0; i < count; i++) {
+      if (bt_ready && strcmp(jobs[i], "com.apple.bluetoothd") == 0)
+         fprintf(f, "\t<key>%s</key>\n\t<false/>\n", jobs[i]);
+      else
+         fprintf(f, "\t<key>%s</key>\n\t<true/>\n", jobs[i]);
+   }
    FILE *extra = fopen(DROP_DIR "disabled.list", "r");
    char job[256];
    while (extra && fgets(job, sizeof(job), extra)) {
       job[strcspn(job, " \t\r\n")] = 0;
-      if (job[0] && job[0] != '#') {
+      if (job[0] && job[0] != '#' && !(bt_ready && strcmp(job, "com.apple.bluetoothd") == 0)) {
          fprintf(f, "\t<key>%s</key>\n\t<true/>\n", job);
          count++;
       }
@@ -752,8 +756,8 @@ to_background(const char *name)
    /* proc_name is the first 16 characters: "GeneralMapsWidge", "CalendarWidgetEx" */
    /* boot-0320: after the widgets, these took 1-2 cores each (dasd up to 195%, duetexpertd 120%, geod 107%) */
    static const char *const parts[] = {
-      "Widge", "symptomsd", "NewsToday", "chronod", "dasd", "duetexpertd", "geod", "coreduetd", "Spotlight",
-      "mobileassetd", "nsurlsessiond", "pkd", "trustd", "suggestd", "routined", "contextstored", "biomed",
+      "Widge", "NewsToday", "chronod", "dasd", "duetexpertd", "coreduetd", "Spotlight",
+      "mobileassetd", "pkd", "suggestd", "contextstored", "biomed",
    };
    for (size_t i = 0; i < sizeof(parts) / sizeof(parts[0]); i++) {
       if (strstr(name, parts[i]))
@@ -1070,13 +1074,115 @@ mg_cache_set(const char *name, CFTypeRef value)
    CFRelease(cache);
 }
 
+
+/* Real controller firmware is supplied locally from this handset's own vendor image.
+ * Validate Broadcom HCD record framing and terminal Launch_RAM; the kernel checks
+ * every command completion and reads the real controller version after download. */
+static int v6bt_mode(void);
+static int v6bt_cache_update(int undo);
+static int v6bt_alias_at_boot;
+
+static int
+v6_bt_load_fw(void)
+{
+   const char *path = DROP_DIR "bt-murata.hcd";
+   struct stat st;
+   if (lstat(path, &st) || !S_ISREG(st.st_mode) || st.st_size < 3 || st.st_size > 256 * 1024)
+      return 0;
+   FILE *f = fopen(path, "rb");
+   if (!f)
+      return 0;
+   unsigned char *data = malloc((size_t)st.st_size);
+   size_t n = data ? fread(data, 1, (size_t)st.st_size, f) : 0;
+   int extra = fgetc(f);
+   fclose(f);
+   int ok = data && n == (size_t)st.st_size && extra == EOF;
+   size_t at = 0;
+   unsigned last = 0;
+   while (ok && at < n) {
+      if (n - at < 3 || (size_t)data[at+2] > n - at - 3) {
+         ok = 0;
+         break;
+      }
+      last = data[at] | ((unsigned)data[at+1] << 8);
+      at += 3 + data[at+2];
+   }
+   ok = ok && at == n && last == 0xfc4e;
+   if (ok)
+      ok = sysctlbyname("kern.notefe_bt_fw", NULL, NULL, data, n) == 0;
+   free(data);
+   herodrm_log("HERO2LTE V6 BT: controller firmware %s", ok ? "loaded" : "invalid or refused");
+   return ok;
+}
+
+/* Use the existing register-apps implementation in a fresh process.
+ * Do not reset LaunchServices globally just to make Camera visible. */
+static void
+v6_register_camera(void)
+{
+   if (access("/Applications/Camera.app/Camera", X_OK) != 0) {
+      herodrm_log("HERO2LTE V6 CAM: Camera executable absent");
+      return;
+   }
+   char *argv[] = { DROP_DIR "autorun", "--register-apps", "/Applications/Camera.app", NULL };
+   pid_t child;
+   int error = posix_spawn(&child, argv[0], NULL, NULL, argv, environ);
+   if (error) {
+      herodrm_log("HERO2LTE V6 CAM: registration spawn failed %d", error);
+      return;
+   }
+   int status = 0;
+   if (waitpid(child, &status, 0) == child)
+      herodrm_log("HERO2LTE V6 CAM: registration exit %d", status);
+}
+
+/* On platforms where launchctl is supplied, enable the job after the real
+ * transport is ready. If absent, keep the normal cached launchd path and
+ * report the limitation. Never restart the entire launchd service. */
+static void
+v6_bt_launchctl(const char *verb)
+{
+   if (access("/bin/launchctl", X_OK) != 0) {
+      herodrm_log("HERO2LTE V6 BT: launchctl unavailable; launchd job state must be checked");
+      return;
+   }
+   char *argv[] = { "/bin/launchctl", (char *)verb,
+      v6bt_alias_at_boot ? "system/com.apple.herov6btdx" : "system/com.apple.bluetoothd", NULL };
+   pid_t child;
+   int error = posix_spawn(&child, argv[0], NULL, NULL, argv, environ);
+   if (!error) {
+      int status = 0;
+      for (int i = 0; i < 100; i++) {
+         if (waitpid(child, &status, WNOHANG) == child) {
+            herodrm_log("HERO2LTE V6 BT: launchctl %s exit %d", verb, status);
+            return;
+         }
+         usleep(100000);
+      }
+      kill(child, SIGKILL);
+      waitpid(child, &status, 0);
+      herodrm_log("HERO2LTE V6 BT: launchctl %s timed out", verb);
+   } else {
+      herodrm_log("HERO2LTE V6 BT: launchctl %s spawn failed %d", verb, error);
+   }
+}
+
 static void *
 devices_start(__unused void *unused)
 {
    int bt = drop_level("bt.level"), cam = drop_level("cam.level");
+   if (v6bt_mode() == 2) bt = 0;
    if (bt <= 0 && cam <= 0)
       return NULL;
    sleep(20);
+   if (bt == 8 && !v6_bt_load_fw()) {
+      herodrm_log("HERO2LTE V6 BT: refusing activation without complete handset firmware");
+      bt = 0;
+   }
+   if (bt == 8 && sysctlbyname("kern.notefe_bt", NULL, NULL, &bt, sizeof(bt)) != 0) {
+      herodrm_log("HERO2LTE V6 BT: kernel transport initialization failed");
+      bt = 0;
+   }
    if (bt == 8) {
       symlink("/dev/null", "/dev/cu.bluetooth");      /* bluetoothd: "No valid serial port found" without one */
       symlink("/dev/null", "/dev/uart.bluetooth");
@@ -1102,33 +1208,55 @@ devices_start(__unused void *unused)
       }
       herodrm_log("hero-run: devices: bluetooth: /dev links, %d stand-in BlueTool patch files", made);
       mg_cache_set("WifiVendor", CFSTR("Murata"));
-      FILE *f = fopen(DROP_DIR "bt-murata.hcd", "rb");
-      if (f) {
-         static unsigned char fw[256 * 1024];
-         size_t n = fread(fw, 1, sizeof(fw), f);
-         fclose(f);
-         herodrm_log("hero-run: devices: bluetooth patch %zu bytes: %s", n,
-             n && sysctlbyname("kern.notefe_bt_fw", NULL, NULL, fw, n) == 0 ? "loaded" : "NOT loaded");
-      } else {
-         herodrm_log("hero-run: devices: bluetooth: no bt-murata.hcd in the drop");
-      }
    }
    if (bt > 0) {
-      herodrm_log("hero-run: devices: bluetooth level %d: %s", bt,
-          sysctlbyname("kern.notefe_bt", NULL, NULL, &bt, sizeof(bt)) == 0 ? "set" : "refused");
-      if (bt == 8)
-         herodrm_log("hero-run: devices: bluetooth: bluetoothd restarted (%d)", kill_by_name("bluetoothd", SIGKILL));
+      int ok = bt == 8 || sysctlbyname("kern.notefe_bt", NULL, NULL, &bt, sizeof(bt)) == 0;
+      herodrm_log("HERO2LTE V6 BT: level %d: %s", bt, ok ? "ready" : "refused");
+      if (bt == 8 && ok) {
+         if (v6bt_mode() == 2) {
+            herodrm_log("HERO2LTE V6 BT: rollback requested; not enabling daemon");
+         } else {
+            disable_refused_jobs(1);
+            v6_bt_launchctl("enable");
+            v6_bt_launchctl("kickstart");
+            if (v6bt_mode() == 1)
+               herodrm_log("HERO2LTE V6 BT: launchd cache %s",
+                   v6bt_cache_update(0) == 0 ? "verified (next boot)" : "refused");
+         }
+         herodrm_log("HERO2LTE V6 BT: transport ready; daemon/pairing still require validation");
+      }
    }
    if (cam == 8) {
+      struct stat node;
       int seven = 7;
-      herodrm_log("hero-run: devices: camera device: %s",
-          sysctlbyname("kern.notefe_cam", NULL, NULL, &seven, sizeof(seven)) == 0 ? "made" : "refused");
-      /* mediaserverd lists its capture sources once, at its start: again, now that /dev/hakios-camera is there */
-      herodrm_log("hero-run: devices: camera: mediaserverd restarted (%d)", kill_by_name("mediaserverd", SIGKILL));
+      /* This file is an explicit developer assertion AFTER the S7 rail/reset
+       * sequence and a real front-camera frame have been verified. Do not
+       * ship it in a release or auto-create it from a successful sysctl. */
+      if (access(DROP_DIR "v6-front-camera-verified", F_OK) != 0) {
+         herodrm_log("HERO2LTE V6 CAM: front board validation required; no activation");
+         return NULL;
+      }
+      if (access(DROP_DIR "lib/libnotefecam.dylib", R_OK) != 0 ||
+          sysctlbyname("kern.notefe_cam", NULL, NULL, &seven, sizeof(seven)) != 0 ||
+          stat("/dev/hakios-camera", &node) != 0 || !S_ISCHR(node.st_mode)) {
+         herodrm_log("HERO2LTE V6 CAM: front capture interface or plugin unavailable");
+         return NULL;
+      }
+      FILE *flag = fopen(DROP_DIR "cam.media", "w");
+      if (!flag) {
+         herodrm_log("HERO2LTE V6 CAM: media injection flag unavailable");
+         return NULL;
+      }
+      int written = fputs("1\n", flag);
+      int closed = fclose(flag);
+      if (written == EOF || closed != 0)
+         return NULL;
+      herodrm_log("HERO2LTE V6 CAM: restarting media server for front device (%d)", kill_by_name("mediaserverd", SIGKILL));
       sleep(8);
       mg_cache_set("still-camera", kCFBooleanTrue);
       mg_cache_set("front-facing-camera", kCFBooleanTrue);
-      mg_cache_set("rear-facing-camera", kCFBooleanTrue);
+      /* No rear capability: the existing kernel only has a front camera. */
+      v6_register_camera();
    } else if (cam > 0) {
       herodrm_log("hero-run: devices: camera level %d: %s", cam,
           sysctlbyname("kern.notefe_cam", NULL, NULL, &cam, sizeof(cam)) == 0 ? "set" : "refused");
@@ -1265,11 +1393,28 @@ haptics_probe(__unused void *unused)
    return NULL;
 }
 
+#include "hero-v52-repair.h"
+
 int
 main(int main_argc, char **main_argv)
 {
    if (main_argc > 1 && strcmp(main_argv[1], "--register-apps") == 0)
       return register_apps(main_argc, main_argv);
+   struct stat repair_before;
+   off_t repair_pos = stat(DROP_DIR "v52-repair.log", &repair_before) == 0 ? repair_before.st_size : 0;
+   v6bt_cache_boot();
+   hero_v52_repair();
+   FILE *repair_log = fopen(DROP_DIR "v52-repair.log", "r");
+   if (repair_log) {
+      char repair_line[512];
+      if (fseeko(repair_log, repair_pos, SEEK_SET) == 0)
+         while (fgets(repair_line, sizeof(repair_line), repair_log)) {
+            repair_line[strcspn(repair_line, "\r\n")] = 0;
+            herodrm_log("%s", repair_line);
+         }
+      fclose(repair_log);
+   }
+   herodrm_log("V52U1: network/location services left at normal priority; widget policy unchanged");
    disable_bluetooth_audio();
    install_audio_plugin();
    install_metal_plugin();
@@ -1280,7 +1425,7 @@ main(int main_argc, char **main_argv)
    install_wallpaper_pictures();
    wallpapers_for_this_screen();
    migration_restore();
-   disable_refused_jobs();
+   disable_refused_jobs(0);
    census_fd = open(DROP_DIR "census.out", O_RDWR | O_CREAT | O_TRUNC, 0644);
    pid_t census = fork();
    if (census == 0) {

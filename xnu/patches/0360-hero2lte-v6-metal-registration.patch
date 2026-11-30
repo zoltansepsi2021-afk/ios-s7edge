@@ -1,0 +1,23 @@
+diff --git a/iokit/Kernel/arm/HeroGPU.cpp b/iokit/Kernel/arm/HeroGPU.cpp
+index 9bb2ee5..1fad82b 100644
+--- a/iokit/Kernel/arm/HeroGPU.cpp
++++ b/iokit/Kernel/arm/HeroGPU.cpp
+@@ -323,6 +323,18 @@ HeroGPU::start(IOService *provider)
+ 	if (accel) {
+ 		IOAcceleratorES *es = OSTypeAlloc(IOAcceleratorES);
+ 		if (es != NULL && es->init() && es->attach(this)) {
++			// Opt-in: keep the existing GL fallback unless explicitly requested.
++			int v6metal = 0;
++			if (PE_parse_boot_argn("herov6metal", &v6metal, sizeof(v6metal)) && v6metal == 1) {
++				// Publish both names before Metal.framework matches the service.
++				bool named = es->setProperty("MetalPluginName", "HeroMetal");
++				bool cls = es->setProperty("MetalPluginClassName", "HeroMetalDevice");
++				if (!named || !cls) {
++					es->removeProperty("MetalPluginName");
++					es->removeProperty("MetalPluginClassName");
++				}
++				IOLog("HEROGPU: V6 Metal plugin properties %s\n", named && cls ? "published" : "not published");
++			}
+ 			es->registerService();
+ 			IOLog("HEROGPU: IOAcceleratorES registered\n");
+ 		}

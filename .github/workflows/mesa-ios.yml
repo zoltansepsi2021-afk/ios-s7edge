@@ -8,7 +8,7 @@ name: mesa-ios
 on:
   workflow_dispatch:
   push:
-    branches: [herolte]
+    branches: [herolte, 'v6-build-*']
     paths:
       - "gpu/mesa/**"
       - "gpu/metal/**"

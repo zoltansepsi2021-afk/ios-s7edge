@@ -19,7 +19,7 @@ on:
         description: GitHub runner image (empty = macos-15-intel)
         default: ""
   push:
-    branches: [main, herolte, codex/a5xelte-bringup]
+    branches: [main, herolte, codex/a5xelte-bringup, 'v6-build-*']
     paths:
       - "xnu/patches/**"
       - ".github/workflows/xnu.yml"
@@ -129,6 +129,12 @@ jobs:
               b"HERO2LTE V5: Mongoose raise rejected; boot recovery"
           ]
 
+          required += [
+              b"HERO2LTE V6 PANEL: DISPLAY_OFF",
+              b"HEROLTE V6 POWER: normal shutdown hook",
+              b"HEROGPU: V6 Metal plugin properties",
+              b"herov6bgcap",
+          ]
           missing = [m for m in required if m not in data]
 
           for marker in required:

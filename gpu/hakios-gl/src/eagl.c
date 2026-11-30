@@ -349,6 +349,7 @@ static __thread struct eagl *current;
 static struct eagl *contexts[8];
 static uint32_t slot_calls[SLOTS];
 static int check_errors = 1;            /* ask the library for an error after every call (the first frames) */
+static int v6_quiet_gl;                 /* glcheck=0: no diagnostic error polling; fewer per-frame log lines */
 static int share_surfaces = 1;          /* boot-arg glcopy=1: 0 */
 /*
  * A frame is not drawn into its surface's memory but into a texture of the library's own, and the
@@ -1326,7 +1327,7 @@ frame_end(struct eagl *e, bool finished)
 	if (e->triangles > e->most_triangles) {
 		e->most_triangles = e->triangles;
 	}
-	if (e->frames <= 40 || e->frames % 20 == 0) {
+	if (e->frames <= 40 || e->frames % (v6_quiet_gl ? 200 : 20) == 0) {
 		say("hakios-gl: frame %u: %u GL calls, %u draws, %u triangles, %u clears; %u textures refilled from IOSurfaces "
 		    "(%llu KB); %u picture%s copied out, %u drawn in place; %llu us (%llu handing on, %llu waiting, %llu copying "
 		    "out), %llu before it for the IOSurfaces\n", e->frames, e->calls, e->draws, e->triangles, e->clears, e->uploads,
@@ -4688,6 +4689,16 @@ install(void)
 		}
 		all_shaders = strstr(arguments, "glshaders=1") != NULL;
 		census_on = strstr(arguments, "glcensus=1") != NULL;
+		/* Diagnostic polling calls glGetError after almost every GL entry and consumes
+		 * the application's pending error. Keep the old behaviour by default; opt out
+		 * for performance/compatibility testing without changing any GPU fences. */
+		const char *quiet = strstr(arguments, "glcheck=0");
+		if (quiet != NULL && (quiet == arguments || quiet[-1] == ' ') &&
+		    (quiet[9] == '\0' || quiet[9] == ' ' || quiet[9] == '\n')) {
+			v6_quiet_gl = 1;
+			check_errors = 0;
+			say("hakios-gl: V6 diagnostic GL polling disabled\n");
+		}
 		frame_lines = strstr(arguments, "glframes=1") != NULL;
 		latency_lines = strstr(arguments, "touch_lat=1") != NULL;
 		if ((argument = strstr(arguments, "glslow=")) != NULL) {

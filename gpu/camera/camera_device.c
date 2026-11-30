@@ -126,7 +126,6 @@ static OSStatus (*derived_create)(CFAllocatorRef, const struct vtable *, CMBaseC
 static void *(*derived_storage)(CMBaseObjectRef);
 static CMBaseClassID (*device_class_id)(void);
 static CMBaseClassID (*stream_class_id)(void);
-static CFStringRef port_back;           /* kFigCapturePortType_BackFacingCamera */
 static CFStringRef port_front;          /* kFigCapturePortType_FrontFacingCamera */
 
 /*
@@ -171,8 +170,6 @@ find_functions(void)
 	derived_storage = dlsym(RTLD_DEFAULT, "CMBaseObjectGetDerivedStorage");
 	device_class_id = dlsym(RTLD_DEFAULT, "FigCaptureDeviceGetClassID");
 	stream_class_id = dlsym(RTLD_DEFAULT, "FigCaptureStreamGetClassID");
-	port = dlsym(RTLD_DEFAULT, "kFigCapturePortType_BackFacingCamera");
-	port_back = port != NULL ? *port : NULL;
 	port = dlsym(RTLD_DEFAULT, "kFigCapturePortType_FrontFacingCamera");
 	port_front = port != NULL ? *port : NULL;
 	port = dlsym(RTLD_DEFAULT, "kFigCaptureSampleBufferAttachmentKey_MetadataDictionary");
@@ -189,7 +186,7 @@ find_functions(void)
 		    "metadata, and the shutter will wait for ever");
 		md_attachment = NULL;
 	}
-	if (derived_create == NULL || derived_storage == NULL || device_class_id == NULL || stream_class_id == NULL || port_back == NULL ||
+	if (derived_create == NULL || derived_storage == NULL || device_class_id == NULL || stream_class_id == NULL ||
 	    port_front == NULL) {
 		say("CoreMedia's or CMCapture's functions are not there: no camera");
 		return false;
@@ -443,9 +440,7 @@ static const struct camera {
 	bool            turned;         /* its sensor the other way up from the iPhone's: the pictures turned half round */
 	double          focal_length, f_number, pixel_size, fov;
 	int             formats[2][3];  /* sensor width, height, frames a second of "Photo" and of a video format */
-} cameras[2] = {
-	{ 1, "Back Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:0", false, 4.0, 1.8, 1.22, 65.0,
-	  { { 4032, 3024, 30 }, { 4224, 2376, 60 } } },        /* "Photo", "Video-60" */
+} cameras[1] = {
 	{ 2, "Front Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:1", false,   /* Note FE: the 4E6 reads out turned already (0x0101 = 3) */ 2.87, 2.2, 1.0, 70.0,
 	  { { 3088, 2320, 30 }, { 3840, 2160, 30 } } },        /* "Photo", "Video-30" */
 };
@@ -1400,6 +1395,20 @@ load_tuning(struct isp *isp, uint32_t sensor)
 	}
 }
 
+/* The current Exynos 8890 driver supplies one S5K4E6 RAW10 mode.
+ * Reject incorrect headers before allocation or ISP access. */
+static size_t
+v6_front_frame_bytes(const struct hakios_camera_frame *f)
+{
+	if (memcmp(f->magic, HAKIOS_CAMERA_MAGIC, 8) != 0 ||
+	    f->header_bytes != sizeof(*f) || f->sensor != 2 || f->format != 1 ||
+	    f->width != 1304 || f->height != 980 || f->stride != 1630 ||
+	    f->bayer > 3 || f->black >= 1023 || !f->gain_unity || !f->line_ns ||
+	    !f->frame_lines || !f->sequence)
+		return 0;
+	return sizeof(*f) + (size_t)f->stride * f->height;
+}
+
 static void *
 worker(void *context)
 {
@@ -1411,7 +1420,6 @@ worker(void *context)
 	uint8_t *buffer = NULL;
 	size_t bytes = 0;
 	uint32_t tuned_for = ~0u;
-	bool switched = false;
 	float lux = -1, cct = -1;
 	struct af af = { 0 };
 	int device = open(HAKIOS_CAMERA_DEVICE, O_RDWR), failures = 0;
@@ -1428,26 +1436,23 @@ worker(void *context)
 		if (buffer == NULL) {
 			n = read(device, &head, sizeof(head));
 			if (n != (ssize_t)sizeof(head)) {
-				failures += n < 0 && errno == EAGAIN ? 0 : 1;
+				failures++;
 				if (n < 0 && errno == EIO) {
 					say("the kernel's camera has had a fault: no frames");
 					break;
 				}
 				continue;
 			}
-			if (head.sensor != s->camera->sensor) {
-				/* another camera's frames (the kernel's last sensor): changed, and the next ones are this one's */
-				if (!switched) {
-					struct hakios_camera_command c = { .command = HAKIOS_CAMERA_SENSOR, .a = s->camera->sensor, .b = ~0u };
-
-					switched = true;
-					say("the kernel's frames are camera %u's: to %u, the %s", head.sensor, s->camera->sensor, s->camera->name);
-					(void)write(device, &c, sizeof(c));
-				}
-				continue;
+			bytes = v6_front_frame_bytes(&head);
+			if (!bytes) {
+				say("front camera: invalid or unsupported frame header");
+				break;
 			}
-			bytes = sizeof(head) + (size_t)head.stride * head.height;
 			buffer = malloc(bytes);
+			if (!buffer) {
+				say("front camera: frame allocation failed");
+				break;
+			}
 			say("frames of %ux%u from the kernel (the %s)", head.width, head.height, s->camera->name);
 			continue;
 		}
@@ -1459,12 +1464,16 @@ worker(void *context)
 				say("the kernel's camera has had a fault: no more frames");
 				break;
 			}
-			failures += n < 0 && errno == EAGAIN ? 0 : 1;
+			failures++;
 			continue;
 		}
 		failures = 0;
 
 		const struct hakios_camera_frame *f = (const void *)buffer;
+		if (v6_front_frame_bytes(f) != bytes) {
+			say("front camera: invalid frame payload header");
+			break;
+		}
 		const uint8_t *raw = buffer + f->header_bytes;
 		struct hakios_camera_command c;
 
@@ -1592,7 +1601,7 @@ worker(void *context)
  * takes a moment to settle and the exposure longer), the second only when the graph starts the
  * stream itself (`graph` true, the FigCaptureStream start method).
  */
-static CMBaseObjectRef all_streams[2];  /* the device's, back and front */
+
 static OSStatus stream_stop(CMBaseObjectRef o);
 
 static OSStatus
@@ -1608,13 +1617,6 @@ stream_begin(CMBaseObjectRef o, bool graph)
 	}
 	if (s->running) {
 		return 0;
-	}
-	/* one camera at a time: the kernel gives one sensor's frames (the other stream's worker stopped first) */
-	for (int i = 0; i < 2; i++) {
-		if (all_streams[i] != NULL && all_streams[i] != o && stream_of(all_streams[i])->running) {
-			say("stream: the %s's frames stop for the %s's", stream_of(all_streams[i])->camera->name, s->camera->name);
-			(void)stream_stop(all_streams[i]);
-		}
 	}
 	s->running = true;
 	s->frames = 0;
@@ -1924,7 +1926,7 @@ OSStatus
 hakios_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options, CMBaseObjectRef *out)
 {
 	static bool found, usable;
-	CMBaseObjectRef device = NULL, stream[2];
+	CMBaseObjectRef device = NULL, stream[1];
 	struct device *d;
 
 	(void)options;
@@ -1935,28 +1937,20 @@ hakios_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options, C
 	if (!usable || out == NULL) {
 		return ERR_UNSUPPORTED;
 	}
-	if ((stream[0] = stream_create(allocator, &cameras[0], port_back)) == NULL) {
-		return ERR_UNSUPPORTED;
-	}
-	if ((stream[1] = stream_create(allocator, &cameras[1], port_front)) == NULL) {
-		CFRelease(stream[0]);
+	if ((stream[0] = stream_create(allocator, &cameras[0], port_front)) == NULL) {
 		return ERR_UNSUPPORTED;
 	}
 	if (derived_create(allocator, &device_vtable, device_class_id(), &device) != 0 || device == NULL) {
 		CFRelease(stream[0]);
-		CFRelease(stream[1]);
 		say("the device cannot be made");
 		return ERR_UNSUPPORTED;
 	}
 	d = derived_storage(device);
 	memset(d, 0, sizeof(*d));
-	d->streams = CFArrayCreate(NULL, (const void **)stream, 2, &kCFTypeArrayCallBacks);
-	all_streams[0] = stream[0];             /* (kept by the device's array) */
-	all_streams[1] = stream[1];
+	d->streams = CFArrayCreate(NULL, (const void **)stream, 1, &kCFTypeArrayCallBacks);
 	d->supported = supported(device_props, sizeof(device_props) / sizeof(device_props[0]));
 	CFRelease(stream[0]);
-	CFRelease(stream[1]);
 	*out = device;
-	say("the device made: two streams, the back camera and the front one");
+	say("the device made: one physical front-camera stream");
 	return 0;
 }

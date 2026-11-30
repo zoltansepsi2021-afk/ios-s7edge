@@ -1,0 +1,18 @@
+diff --git a/bsd/dev/sweet_net.c b/bsd/dev/sweet_net.c
+--- a/bsd/dev/sweet_net.c
++++ b/bsd/dev/sweet_net.c
+@@ -279,9 +279,12 @@
+ static void
+ net_link_event(ifnet_t ifp, uint32_t code)
+ {
+-	_Alignas(struct kern_event_msg) char message[sizeof(struct kern_event_msg) + sizeof(struct net_event_data)] = { 0 };
++	/* event_data starts at KEV_MSG_HEADER_SIZE, not sizeof(kern_event_msg):
++	 * the legacy KPI includes event_data[1] in sizeof. Use the wire layout
++	 * that configd and the kernel event consumers expect. */
++	_Alignas(struct kern_event_msg) char message[KEV_MSG_HEADER_SIZE + sizeof(struct net_event_data)] = { 0 };
+ 	struct kern_event_msg *header = (struct kern_event_msg *)message;
+-	struct net_event_data *about = (struct net_event_data *)(header + 1);
++	struct net_event_data *about = (struct net_event_data *)(message + KEV_MSG_HEADER_SIZE);
+ 
+ 	header->total_size = sizeof(message);
+ 	header->vendor_code = KEV_VENDOR_APPLE;

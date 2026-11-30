@@ -1,0 +1,96 @@
+diff --git a/iokit/Kernel/arm/SweetPlatformExpert.cpp b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+--- a/iokit/Kernel/arm/SweetPlatformExpert.cpp
++++ b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+@@ -9,12 +9,19 @@
+ #include <IOKit/IOPlatformExpert.h>
+ #include <IOKit/IODeviceTreeSupport.h>
+ #include <IOKit/IOLib.h>
++#if defined(HEROLTE)
++#include <pexpert/pexpert.h>
++extern "C" void herolte_v6_power_down(int restart);
++#endif
+ 
+ class SweetPlatformExpert : public IODTPlatformExpert {
+ 	OSDeclareDefaultStructors(SweetPlatformExpert);
+ 
+ public:
+ 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++#if defined(HEROLTE)
++	int haltRestart(unsigned int type) APPLE_KEXT_OVERRIDE;
++#endif
+ 	void processTopLevel(IORegistryEntry *root) APPLE_KEXT_OVERRIDE;
+ 	const char *deleteList(void) APPLE_KEXT_OVERRIDE;
+ 	const char *excludeList(void) APPLE_KEXT_OVERRIDE;
+@@ -41,6 +48,18 @@
+ #endif
+ 	return true;
+ }
++
++#if defined(HEROLTE)
++int
++SweetPlatformExpert::haltRestart(unsigned int type)
++{
++	/* Normal terminal shutdown/restart only. Do not change panic handling. */
++	if (type == kPEHaltCPU || type == kPERestartCPU) {
++		herolte_v6_power_down(type == kPERestartCPU);
++	}
++	return IODTPlatformExpert::haltRestart(type);
++}
++#endif
+ 
+ const char *
+ SweetPlatformExpert::deleteList(void)
+diff --git a/bsd/dev/herolte_gpu.c b/bsd/dev/herolte_gpu.c
+--- a/bsd/dev/herolte_gpu.c
++++ b/bsd/dev/herolte_gpu.c
+@@ -5278,12 +5278,50 @@
+ 	herolte_wifi_firmware(cfg);
+ }
+ 
++/*
++ * V6: normal power-off/restart, adapted from upstream 9195.
++ * Map PMU at ordinary boot, never from the terminal shutdown path.
++ * The iOS 16 tree does not implement the donor's panic-log flush helper.
++ */
++static vm_offset_t v6_shutdown_pmu;
++void herolte_v6_power_down(int restart);
++void
++herolte_v6_power_down(int restart)
++{
++	vm_offset_t pmu = v6_shutdown_pmu;
++	if (!pmu) {
++		return;
++	}
++	printf("HEROLTE V6 POWER: %s\\n", restart ? "normal restart" : "normal power off");
++	__asm__ volatile ("dsb sy" ::: "memory");
++	if (restart) {
++		hg_wr(pmu, 0x80c, 0); /* INFORM3: normal boot, upstream 9195 */
++		__asm__ volatile ("dsb sy" ::: "memory");
++		hg_wr(pmu, 0x400, 1); /* SWRESET */
++	} else {
++		hg_wr(pmu, 0x330c, hg_rd(pmu, 0x330c) & ~(1u << 8)); /* PS_HOLD */
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++	/* External power can keep the rails up. Do not spin at full speed. */
++	for (;;) {
++		__builtin_arm_wfi();
++	}
++}
++
+ void
+ herolte_gpu_probe(void)
+ {
+ 	int enabled = 1;
+ 	thread_t thread;
+ 	uint32_t twrp = 0;
++
++	uint32_t v6_power = 0;
++	PE_parse_boot_argn("herov6power", &v6_power, sizeof(v6_power));
++	if (v6_power == 1) {
++		v6_shutdown_pmu = ml_io_map(HG_PMU_PA, 0x4000);
++		printf("HEROLTE V6 POWER: normal shutdown hook %s\\n",
++		    v6_shutdown_pmu ? "armed" : "not armed (map failed)");
++	}
+ 
+ 	PE_parse_boot_argn("herogpu_flush", &hg_flush_mode, sizeof(hg_flush_mode));
+ 	PE_parse_boot_argn("herogpu_sleep_us", &hg_sleep_us, sizeof(hg_sleep_us));

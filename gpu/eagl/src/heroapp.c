@@ -14,6 +14,7 @@
 #include <objc/runtime.h>
 #include <stdarg.h>
 #include <stdbool.h>
+#include <stdio.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -240,6 +241,101 @@ heic_census_thread(void *unused)
    return NULL;
 }
 
+/* iOS 16.7.16: SafariCore's injected-bundle lookup can fail on the
+ * flattened Cryptex layout. Resolve the real installed plugin rather than
+ * suppressing its assertion or creating a dummy executable. MobileSafari only.
+ */
+static id (*v6_safari_original)(id, SEL);
+
+static id
+v6_safari_string(const char *s)
+{
+   return ((id (*)(id, SEL, const char *))objc_msgSend)((id)objc_getClass("NSString"),
+      sel_registerName("stringWithUTF8String:"), s);
+}
+
+static bool
+v6_safari_plist_matches(const char *path, const char *identifier,
+   const char *executable, const char *package_type)
+{
+   id name = v6_safari_string(path);
+   id dict = ((id (*)(id, SEL, id))objc_msgSend)((id)objc_getClass("NSDictionary"),
+      sel_registerName("dictionaryWithContentsOfFile:"), name);
+   if (!dict)
+      return false;
+   const char *keys[] = {"CFBundleIdentifier", "CFBundleExecutable", "CFBundlePackageType", "CFBundleVersion"};
+   const char *values[] = {identifier, executable, package_type, "8615.8.1.10.3"};
+   for (unsigned i = 0; i < sizeof(keys)/sizeof(keys[0]); i++) {
+      id value = ((id (*)(id, SEL, id))objc_msgSend)(dict, sel_registerName("objectForKey:"),
+         v6_safari_string(keys[i]));
+      if (!value || strcmp(text_of(value), values[i]) != 0)
+         return false;
+   }
+   return true;
+}
+
+static id
+v6_safari_injected_url(id self, SEL command)
+{
+   const char *roots[] = {
+      "/System/Library/PrivateFrameworks/MobileSafari.framework",
+      "/System/Cryptexes/OS/System/Library/PrivateFrameworks/MobileSafari.framework",
+      "/private/preboot/Cryptexes/OS/System/Library/PrivateFrameworks/MobileSafari.framework"
+   };
+   for (unsigned i = 0; i < sizeof(roots)/sizeof(roots[0]); i++) {
+      char framework[512], plugin[512], info[512];
+      int f = snprintf(framework, sizeof(framework), "%s/Info.plist", roots[i]);
+      int p = snprintf(plugin, sizeof(plugin), "%s/PlugIns/Safari.wkbundle", roots[i]);
+      int n = snprintf(info, sizeof(info), "%s/Info.plist", plugin);
+      if (f < 0 || (size_t)f >= sizeof(framework) || p < 0 || (size_t)p >= sizeof(plugin) ||
+          n < 0 || (size_t)n >= sizeof(info))
+         continue;
+      if (!v6_safari_plist_matches(framework, "com.apple.mobilesafari.framework", "MobileSafari", "FMWK") ||
+          !v6_safari_plist_matches(info, "com.apple.mobilesafari.Safari", "Safari", "BNDL"))
+         continue;
+      /* A standalone executable is not required for a dyld-cached image.
+       * Return the real bundle URL; WebKit still performs its normal load.
+       */
+      id url = ((id (*)(id, SEL, id, bool))objc_msgSend)((id)objc_getClass("NSURL"),
+         sel_registerName("fileURLWithPath:isDirectory:"), v6_safari_string(plugin), true);
+      if (url) {
+         herodrm_log("V6 Safari: resolved genuine injected bundle: %s", plugin);
+         return url;
+      }
+   }
+   herodrm_log("V6 Safari: no verified injected bundle; original lookup");
+   return v6_safari_original(self, command);
+}
+
+static void
+v6_safari_install(void)
+{
+   if (strcmp(getprogname(), "MobileSafari") != 0 ||
+       access("/private/var/herolte/safari.bundle.off", F_OK) == 0)
+      return;
+   SEL sel = sel_registerName("safari_safariInjectedBundleURL");
+   Class bundle = objc_getClass("NSBundle");
+   Method method = bundle ? class_getClassMethod(bundle, sel) : NULL;
+   if (!method && bundle) {
+      (void)dlopen("/System/Library/PrivateFrameworks/SafariCore.framework/SafariCore", RTLD_LAZY);
+      method = class_getClassMethod(bundle, sel);
+   }
+   if (!method || method_getNumberOfArguments(method) != 2) {
+      herodrm_log("V6 Safari: injected-bundle selector unavailable");
+      return;
+   }
+   char type[32] = {0};
+   method_getReturnType(method, type, sizeof(type));
+   if (type[0] != '@')
+      return;
+   IMP original = method_getImplementation(method);
+   if (!original || original == (IMP)v6_safari_injected_url)
+      return;
+   v6_safari_original = (id (*)(id, SEL))original;
+   method_setImplementation(method, (IMP)v6_safari_injected_url);
+   herodrm_log("V6 Safari: injected-bundle resolver installed");
+}
+
 __attribute__((constructor)) static void
 install(void)
 {
@@ -281,6 +377,7 @@ install(void)
       }
       herodrm_log("PosterBoard: home preview in a bitmap: %d", preview != NULL);
    }
+   v6_safari_install();
    NSSetUncaughtExceptionHandler(uncaught);
    dlopen("/System/Library/Frameworks/OpenGLES.framework/OpenGLES", RTLD_LAZY);
    Class context = objc_getClass("EAGLContext");

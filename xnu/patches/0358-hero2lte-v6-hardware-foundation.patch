@@ -1,0 +1,423 @@
+diff --git a/bsd/dev/herolte_gl.c b/bsd/dev/herolte_gl.c
+--- a/bsd/dev/herolte_gl.c
++++ b/bsd/dev/herolte_gl.c
+@@ -713,20 +713,27 @@
+ 	return n;
+ }
+ 
+-static void notefe_bt_patch(vm_offset_t uart);
+-
+-static void
++static bool notefe_bt_patch(vm_offset_t uart);
++
++static bool
++v6_bt_complete(const uint8_t *ev, unsigned n, uint16_t op)
++{
++	return n >= 7 && ev[0] == 0x04 && ev[1] == 0x0e &&
++	    n == 3u + ev[2] && (ev[4] | ev[5] << 8) == op && ev[6] == 0;
++}
++
++static bool
+ notefe_bt_up(int level, vm_offset_t top, vm_offset_t pins, vm_offset_t pins_i, vm_offset_t uart)
+ {
+ 	if (level == 6) {
+ 		notefe_pin(pins, 0x60, 7, 1, -1, 0);
+ 		printf("NOTEFE BT: BT_REG_ON low (chip off)\n");
+-		return;
++		return true;
+ 	}
+ 	uint64_t rate = notefe_bt_rate(top);
+ 	if (rate < 1843200 || rate > 1000000000ull) {
+ 		printf("NOTEFE BT: clock rate %llu Hz unusable, stopping\n", rate);
+-		return;
++		return false;
+ 	}
+ 	for (unsigned pin = 0; pin < 4; pin++) {
+ 		notefe_pin(pins, 0x00, pin, 2, 3, -1);
+@@ -756,8 +763,12 @@
+ 	notefe_wr(uart, 0x08, 0x7);
+ 	delay(100);
+ 	notefe_wr(uart, 0x08, 0x1);
++	if (!tx || got != 16 || memcmp(in, out, 16) != 0) {
++		printf("HERO2LTE V6 BT: UART loopback failed\n");
++		return false;
++	}
+ 	if (level < 4) {
+-		return;
++		return true;
+ 	}
+ 	notefe_pin(pins_i, 0x20, 3, 1, -1, 1);          /* BT_WAKE output high */
+ 	notefe_pin(pins, 0x60, 7, 1, -1, 0);            /* BT_REG_ON output low */
+@@ -770,11 +781,20 @@
+ 	got = notefe_uart_read(uart, in, sizeof(in), 200000, 0);
+ 	notefe_hex("chip said by itself", in, got);
+ 	if (level < 5) {
+-		return;
++		return true;
+ 	}
+ 	uint8_t ev[260];
+-	notefe_hci(uart, 0x0c03, ev, sizeof(ev));                       /* HCI_Reset */
++	unsigned reset_n = notefe_hci(uart, 0x0c03, ev, sizeof(ev));
++	if (!v6_bt_complete(ev, reset_n, 0x0c03)) {
++		notefe_pin(pins, 0x60, 7, 1, -1, 0);
++		return false;
++	}
+ 	unsigned n = notefe_hci(uart, 0x1001, ev, sizeof(ev));           /* Read Local Version */
++	if (n < 15 || !v6_bt_complete(ev, n, 0x1001) || (ev[11] | ev[12] << 8) != 0x000f) {
++		printf("HERO2LTE V6 BT: controller did not report a valid Broadcom HCI version\n");
++		notefe_pin(pins, 0x60, 7, 1, -1, 0);
++		return false;
++	}
+ 	if (n >= 15 && ev[1] == 0x0e) {
+ 		printf("NOTEFE BT: version: status %u hci %u rev %#x lmp %u manufacturer %#x lmp_sub %#x\n", ev[6], ev[7],
+ 		    ev[8] | ev[9] << 8, ev[10], ev[11] | ev[12] << 8, ev[13] | ev[14] << 8);
+@@ -789,9 +809,11 @@
+ 		name[k] = 0;
+ 		printf("NOTEFE BT: local name \"%s\"\n", name);
+ 	}
+-	if (level >= 7) {
+-		notefe_bt_patch(uart);
+-	}
++	if (level >= 7 && !notefe_bt_patch(uart)) {
++		notefe_pin(pins, 0x60, 7, 1, -1, 0);
++		return false;
++	}
++	return true;
+ }
+ 
+ /*
+@@ -804,13 +826,13 @@
+ static uint8_t *notefe_bt_fw_buf;
+ static uint32_t notefe_bt_fw_len;
+ 
+-static void
++static bool
+ notefe_bt_patch(vm_offset_t uart)
+ {
+ 	uint8_t ev[260];
+ 	if (!notefe_bt_fw_buf || notefe_bt_fw_len < 3) {
+ 		printf("NOTEFE BT: no patch loaded (kern.notefe_bt_fw)\n");
+-		return;
++		return false;
+ 	}
+ 	/* check the file first: records must end exactly at its end */
+ 	uint32_t at = 0, records = 0;
+@@ -820,11 +842,11 @@
+ 	}
+ 	if (at != notefe_bt_fw_len) {
+ 		printf("NOTEFE BT: patch malformed (%u records, ends at %u of %u)\n", records, at, notefe_bt_fw_len);
+-		return;
+-	}
+-	if (notefe_hci(uart, 0xfc2e, ev, sizeof(ev)) < 7 || ev[6] != 0) {
++		return false;
++	}
++	if (!v6_bt_complete(ev, notefe_hci(uart, 0xfc2e, ev, sizeof(ev)), 0xfc2e)) {
+ 		printf("NOTEFE BT: Download Minidriver refused\n");
+-		return;
++		return false;
+ 	}
+ 	delay(50000);
+ 	uint32_t sent = 0, bad = 0;
+@@ -834,30 +856,33 @@
+ 		uint8_t hdr = 0x01;
+ 		if (!notefe_uart_write(uart, &hdr, 1) || !notefe_uart_write(uart, notefe_bt_fw_buf + at, 3u + len)) {
+ 			printf("NOTEFE BT: patch TX stuck at record %u\n", sent);
+-			return;
++			return false;
+ 		}
+ 		unsigned n = notefe_uart_read(uart, ev, 3, 2000000, 3);
+ 		if (n == 3 && ev[0] == 0x04) {
+ 			n += notefe_uart_read(uart, ev + 3, ev[2], 500000, ev[2]);
+ 		}
+-		if (n < 7 || ev[1] != 0x0e || (ev[4] | ev[5] << 8) != op || ev[6] != 0) {
++		if (!v6_bt_complete(ev, n, op)) {
+ 			if (bad++ < 3) {
+ 				char what[48];
+ 				snprintf(what, sizeof(what), "patch record %u op %#06x ->", sent, op);
+ 				notefe_hex(what, ev, n);
+ 			}
+-			if (n == 0) {
+-				printf("NOTEFE BT: no answer, stopping the patch at record %u of %u\n", sent, records);
+-				return;
+-			}
++			printf("HERO2LTE V6 BT: firmware record %u rejected; aborting\n", sent);
++			return false;
+ 		}
+ 		at += 3u + len;
+ 		sent++;
+ 	}
+ 	printf("NOTEFE BT: patch sent: %u of %u records, %u odd answers\n", sent, records, bad);
+ 	delay(250000);
+-	notefe_hci(uart, 0x0c03, ev, sizeof(ev));
++	if (!v6_bt_complete(ev, notefe_hci(uart, 0x0c03, ev, sizeof(ev)), 0x0c03)) {
++		return false;
++	}
+ 	unsigned n = notefe_hci(uart, 0x1001, ev, sizeof(ev));
++	if (n < 15 || !v6_bt_complete(ev, n, 0x1001) || (ev[11] | ev[12] << 8) != 0x000f) {
++		return false;
++	}
+ 	if (n >= 15 && ev[1] == 0x0e) {
+ 		printf("NOTEFE BT: after patch: hci %u rev %#x lmp %u manufacturer %#x lmp_sub %#x\n", ev[7],
+ 		    ev[8] | ev[9] << 8, ev[10], ev[11] | ev[12] << 8, ev[13] | ev[14] << 8);
+@@ -872,6 +897,7 @@
+ 		name[k] = 0;
+ 		printf("NOTEFE BT: after patch: local name \"%s\"\n", name);
+ 	}
++	return true;
+ }
+ 
+ static int
+@@ -1556,12 +1582,12 @@
+ 	return 0;
+ }
+ 
+-static void
++static bool
+ notefe_bt_service(vm_offset_t uart)
+ {
+ 	if (nbt_running) {
+ 		printf("NOTEFE BT: transport already running\n");
+-		return;
++		return true;
+ 	}
+ 	nbt_uart = uart;
+ 	nbt_termios.c_cflag = CS8 | CREAD | CLOCAL;
+@@ -1580,20 +1606,40 @@
+ 	struct kern_ctl_reg sk = ios;
+ 	strlcpy(sk.ctl_name, "com.apple.uart.sk.bluetooth", sizeof(sk.ctl_name));
+ 	errno_t e1 = ctl_register(&ios, &nbt_ios_ref);
++	if (e1) {
++		printf("HERO2LTE V6 BT: UART control registration failed %d\n", e1);
++		return false;
++	}
+ 	errno_t e2 = ctl_register(&sk, &nbt_sk_ref);
++	if (e2) {
++		ctl_deregister(nbt_ios_ref);
++		printf("HERO2LTE V6 BT: Skywalk control registration failed %d\n", e2);
++		return false;
++	}
+ 	thread_t th;
+ 	kern_return_t kr = kernel_thread_start(nbt_thread, NULL, &th);
+ 	if (kr == KERN_SUCCESS) {
+ 		thread_deallocate(th);
+ 		nbt_running = true;
++	} else {
++		ctl_deregister(nbt_sk_ref);
++		ctl_deregister(nbt_ios_ref);
+ 	}
+ 	printf("NOTEFE BT: transport: com.apple.uart.bluetooth (%d), com.apple.uart.sk.bluetooth (%d), bridge thread %d\n",
+ 	    e1, e2, kr);
+-}
+-
+-static void
++	return nbt_running;
++}
++
++static bool
+ notefe_bt_probe(int level)
+ {
++	if (nbt_running && level >= 3) {
++		return level == 8;
++	}
++	if (level >= 7 && (!notefe_bt_fw_buf || notefe_bt_fw_len < 3)) {
++		printf("HERO2LTE V6 BT: hardware firmware required before activation\n");
++		return false;
++	}
+ 	static vm_offset_t top, peric1, pins, pins_i, alive, uart;
+ 	if (!top) {
+ 		top = ml_io_map(0x10570000u, 0x1000);
+@@ -1605,7 +1651,7 @@
+ 	}
+ 	if (!top || !peric1 || !pins || !pins_i || !alive || !uart) {
+ 		printf("NOTEFE BT: map failed\n");
+-		return;
++		return false;
+ 	}
+ 	uint32_t pclk = notefe_rd(peric1, 0x800), sclk = notefe_rd(peric1, 0x860);
+ 	printf("NOTEFE BT: TOP uart1 mux %#x div %#x enable %#x\n", notefe_rd(top, 0x354), notefe_rd(top, 0x4b4),
+@@ -1618,22 +1664,24 @@
+ 	notefe_bt_bank("gpi2 (BT_WAKE)", pins_i, 0x20, 3);
+ 	notefe_bt_bank("gpa2 (BT_HOST_WAKE)", alive, 0x40, 3);
+ 	if (level < 2) {
+-		return;
++		return true;
+ 	}
+ 	if (!((pclk >> 13) & 1) || !(sclk & 1)) {
+ 		printf("NOTEFE BT: uart1 clocks off, registers not read\n");
+-		return;
++		return false;
+ 	}
+ 	for (uint32_t o = 0; o < 0x40; o += 0x10) {
+ 		printf("NOTEFE BT: uart1 +%#04x: %#x %#x %#x %#x\n", o, notefe_rd(uart, o), notefe_rd(uart, o + 4),
+ 		    notefe_rd(uart, o + 8), notefe_rd(uart, o + 12));
+ 	}
+-	if (level >= 3) {
+-		notefe_bt_up(level == 8 ? 7 : level, top, pins, pins_i, uart);
+-	}
+-	if (level == 8) {
+-		notefe_bt_service(uart);
+-	}
++	if (level >= 3 && !notefe_bt_up(level == 8 ? 7 : level, top, pins, pins_i, uart)) {
++		return false;
++	}
++	if (level == 8 && !notefe_bt_service(uart)) {
++		notefe_pin(pins, 0x60, 7, 1, -1, 0);
++		return false;
++	}
++	return true;
+ }
+ 
+ static int
+@@ -1651,8 +1699,10 @@
+ 	if (value < 1 || value > 8) {
+ 		return EINVAL;
+ 	}
++	if (!notefe_bt_probe(value)) {
++		return EIO;
++	}
+ 	notefe_bt_last = value;
+-	notefe_bt_probe(value);
+ 	return 0;
+ }
+ 
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -58,6 +58,55 @@
+ 
+ #if defined(ARM64_BOARD_CONFIG_HEROLTE)
+ static void sweet_fb_copy_init(void);
++/*
++ * HERO2LTE V6 experimental panel blank/unblank, not rail power-off.
++ * Samsung decon_8890/regs-dsim.h + dsim_reg_8890.c + the WQHD
++ * panel parameter tables: DCS short write 0x05, DISPLAY_OFF 0x28,
++ * DISPLAY_ON 0x29. Use only the already-running S-Boot link.
++ * Never change clock, packet-go, reset, sleep-in, or regulator state.
++ * Return 0 before issuing a packet, 1 if issued but completion unknown,
++ * 2 if the header FIFO drained. No panel ACK is implied.
++ */
++static unsigned
++v6_panel_dcs(uintptr_t base, uint8_t command)
++{
++	if (!base || (command != 0x28 && command != 0x29)) {
++		return 0;
++	}
++	volatile uint32_t *r = (volatile uint32_t *)base;
++	const uint32_t fifo_empty = 1u << 10, fifo_full = 1u << 11;
++	const uint32_t irq_empty = 1u << 28, irq_overflow = 1u << 26;
++	/* Refuse if the bootloader's command engine is not in a usable state. */
++	if (!(r[0x04 / 4] & (1u << 24)) ||
++	    !(r[0x08 / 4] & (1u << 10)) ||
++	    !(r[0x10 / 4] & (1u << 17)) ||
++	    (r[0x78 / 4] & (1u << 21))) {
++		return 0;
++	}
++	for (unsigned i = 0; i < 200; i++) {
++		uint32_t state = r[0x4c / 4];
++		if ((state & fifo_empty) && !(state & fifo_full)) {
++			r[0x34 / 4] = irq_empty | irq_overflow; /* W1C, command interrupts only */
++			__asm__ volatile("dsb sy" ::: "memory");
++			r[0x3c / 4] = 0x05u | ((uint32_t)command << 8);
++			__asm__ volatile("dsb sy" ::: "memory");
++			for (unsigned j = 0; j < 200; j++) {
++				uint32_t irq = r[0x34 / 4];
++				if (irq & irq_overflow) {
++					return 1;
++				}
++				if ((irq & irq_empty) && (r[0x4c / 4] & fifo_empty)) {
++					return 2;
++				}
++				IODelay(20);
++			}
++			return 1;
++		}
++		IODelay(20);
++	}
++	return 0;
++}
++
+ /* No CPU copies to the panel before this mach time (herolte_gpu.c). */
+ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ extern "C" uint64_t sweet_fb_hold_until;
+@@ -227,6 +276,12 @@
+ 	uint64_t      fPerfMaxNS;
+ 	uint64_t      fPerfWindowStart;
+ #endif
++#if defined(ARM64_BOARD_CONFIG_HEROLTE)
++	uintptr_t     fV6Dsim;
++	bool          fV6PanelMayBeOff;
++	bool          fV6BlankAttempted;
++	unsigned      fV6WakeTries;
++#endif
+ 	bool          fPowerOff;      /* RequestPowerChange(0) */
+ 	uint32_t      fFadeStep;      /* fade-out steps done while off */
+ 
+@@ -473,6 +528,14 @@
+ 		fSurface = sweet_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, SWEET_FB_FORMAT_BGRA);
+ 		fPixels = fSurface != NULL ? fSurface->kernelAddress() : 0;
+ 	}
++#if defined(ARM64_BOARD_CONFIG_HEROLTE)
++	uint32_t v6_panel = 0;
++	PE_parse_boot_argn("herov6panel", &v6_panel, sizeof(v6_panel));
++	fV6Dsim = v6_panel == 1 ? ml_io_map(0x13900000u, 0x1000) : 0;
++	fV6PanelMayBeOff = false;
++	fV6BlankAttempted = false;
++	fV6WakeTries = 0;
++#endif
+ 	fWorkLoop = IOWorkLoop::workLoop();
+ 	if (fLock == NULL || fClients == NULL || fPixels == 0 || fWorkLoop == NULL) {
+ 		IOLog("SWEET FB: setup failed\n");
+@@ -679,7 +742,7 @@
+ 	IOLockLock(fb->fLock);
+ 	bool show = fb->fDirty && !fb->fPowerOff;
+ #if defined(ARM64_BOARD_CONFIG_HEROLTE)
+-	show = show && mach_absolute_time() >= sweet_fb_hold_until;
++	show = show && !fb->fV6PanelMayBeOff && mach_absolute_time() >= sweet_fb_hold_until;
+ #endif
+ 	uint64_t seq = 0;
+ 	if (show) {
+@@ -771,6 +834,13 @@
+ 		}
+ #if defined(ARM64_BOARD_CONFIG_HEROLTE)
+ 		if (step > 6) {
++			if (fb->fV6Dsim && !fb->fV6BlankAttempted) {
++				fb->fV6BlankAttempted = true;
++				fb->fV6WakeTries = 0;
++				unsigned result = v6_panel_dcs(fb->fV6Dsim, 0x28);
++				fb->fV6PanelMayBeOff = result != 0;
++				IOLog("HERO2LTE V6 PANEL: DISPLAY_OFF result %u\n", result);
++			}
+ 			/* (0330) black and off: 5 ticks a second instead of 60, so that whatever waits for them sleeps */
+ 			fb->fVsyncNext = 0;
+ 			sender->setTimeoutMS(200);
+@@ -780,7 +850,30 @@
+ 		fb->rearmVsync(sender);
+ 		return;
+ 	}
++#if defined(ARM64_BOARD_CONFIG_HEROLTE)
++	if (fb->fV6PanelMayBeOff && fb->fV6WakeTries < 3) {
++		/* Both timers are on fWorkLoop. Never wait for TE to turn the panel back on. */
++		IOLockUnlock(fb->fLock);
++		fb->fV6WakeTries++;
++		unsigned result = v6_panel_dcs(fb->fV6Dsim, 0x29);
++		IOLog("HERO2LTE V6 PANEL: DISPLAY_ON result %u, attempt %u\n",
++		    result, fb->fV6WakeTries);
++		if (result == 2) {
++			fb->fV6PanelMayBeOff = false;
++		}
++		IOLockLock(fb->fLock);
++		if (!fb->fV6PanelMayBeOff) {
++			fb->fDirty = true;
++		}
++	}
++	if (!fb->fV6PanelMayBeOff) {
++		fb->fV6BlankAttempted = false;
++	}
++#endif
+ 	bool flush = fb->fDirty && (count % fb->fFlushTicks) == 0 && fb->fShow == NULL;
++#if defined(ARM64_BOARD_CONFIG_HEROLTE)
++	flush = flush && !fb->fV6PanelMayBeOff;
++#endif
+ #if defined(ARM64_BOARD_CONFIG_HEROLTE)
+ 	/* bsd/dev/herolte_gpu.c holds the panel for its GPU-drawn test frames. */
+ 	if (flush && now < sweet_fb_hold_until) {
