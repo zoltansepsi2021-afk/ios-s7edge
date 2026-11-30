@@ -19,7 +19,7 @@ index 018087d..0be6f63 100644
 +static int
 +sweet_top_cap_percent(const char *name, int widget_percent, int bg_percent)
 +{
-+	if (strstr(name, "Widge") != NULL) {
++	if (strnstr(name, "Widge", strlen(name)) != NULL) {
 +		return widget_percent > 0 && widget_percent <= 100 ? widget_percent : 0;
 +	}
 +	if (bg_percent <= 0 || bg_percent > 100) {
